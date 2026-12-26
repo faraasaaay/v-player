@@ -22,3 +22,6 @@ tracing-subscriber.workspace = true
 v-player-core.workspace = true
 v-player-store.workspace = true
 v-player-surface.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+velopack.workspace = true

@@ -56,7 +56,7 @@ pub const MPV_RENDER_UPDATE_FRAME: u64 = 1;
 pub const MPV_RENDER_API_TYPE_D3D11: &[u8] = b"d3d11\0";
 pub const MPV_RENDER_API_TYPE_SW: &[u8] = b"sw\0";
 pub const MPV_RENDER_RENDERER_GPU_NEXT: &[u8] = b"gpu-next\0";
-pub const MPV_SW_FORMAT_RGB0: &[u8] = b"rgb0\0";
+pub const MPV_SW_FORMAT_BGR0: &[u8] = b"bgr0\0";
 
 // mpv_error
 pub const MPV_ERROR_NOT_IMPLEMENTED: c_int = -19;

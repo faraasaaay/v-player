@@ -23,6 +23,9 @@ v-player-store = { path = "crates/store" }
 # UI
 gpui-kit = "1.0.0"
 
+# Auto-update (Windows Velopack)
+velopack = "1.2"
+
 # Media / OS
 libloading = "0.8"
 crossbeam-channel = "0.5"

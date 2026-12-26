@@ -1,6 +1,7 @@
 #Requires -Version 5.1
 param(
-    [switch]$Installer
+    [switch]$Installer,
+    [string]$Version
 )
 
 Set-StrictMode -Version Latest
@@ -36,12 +37,35 @@ if ($Installer) {
     }
     New-Item -ItemType Directory -Force -Path $RelDir | Out-Null
 
-    $meta = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
-    $version = ($meta.packages | Where-Object name -eq 'app').version
-    $zipPath = Join-Path $RelDir "v-player-$version-windows-x64.zip"
+    if (-not $Version) {
+        $meta = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+        $Version = ($meta.packages | Where-Object name -eq 'app').version
+    }
+
+    # Portable zip
+    $zipPath = Join-Path $RelDir "v-player-$Version-windows-x64.zip"
     Compress-Archive -Path (Join-Path $DistDir '*') -DestinationPath $zipPath -Force
 
-    $checksums = Get-ChildItem -Path $RelDir -File | ForEach-Object {
+    # Velopack installer + delta/full packages + releases.win.json update feed
+    $vpk = Get-Command 'vpk' -ErrorAction SilentlyContinue
+    if ($vpk) {
+        Write-Host "Packing Velopack release v$Version..."
+        & $vpk.Source pack `
+            --packId 'v-player' `
+            --packTitle 'v-player' `
+            --packVersion $Version `
+            --packDir $DistDir `
+            --mainExe 'v-player.exe' `
+            --outputDir $RelDir `
+            --channel 'win'
+        if ($LASTEXITCODE -ne 0) {
+            throw "vpk pack failed with exit code $LASTEXITCODE."
+        }
+    } else {
+        Write-Warning "vpk CLI not found; skipping Velopack installer packaging."
+    }
+
+    $checksums = Get-ChildItem -Path $RelDir -File | Sort-Object Name | ForEach-Object {
         $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
         "$hash  $($_.Name)"
     }

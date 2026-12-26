@@ -15,12 +15,13 @@ pub enum SurfaceError {
     InvalidDimensions { width: u32, height: u32 },
 }
 
-/// CPU-accessible video frame in tightly packed RGBA8 byte order.
+/// CPU-accessible video frame in tightly packed BGRA8 byte order (matching
+/// GPUI's `RenderImage` native format on Direct3D 11).
 #[derive(Clone)]
 pub struct CpuFrame {
     pub width: u32,
     pub height: u32,
-    /// Tightly packed RGBA8 pixel data (`width * height * 4` bytes).
+    /// Tightly packed BGRA8 pixel data (`width * height * 4` bytes).
     pub pixels: Vec<u8>,
 }
 
@@ -218,12 +219,12 @@ mod d3d11 {
             Ok(())
         }
 
-        /// Copies the current D3D11 render target into a tightly packed RGBA8
-        /// buffer for display through GPUI's `RenderImage` fallback path.
+        /// Copies the current D3D11 render target into a tightly packed BGRA8
+        /// buffer matching GPUI's `RenderImage` format (`DXGI_FORMAT_B8G8R8A8_UNORM`).
         ///
         /// Note: `mpv_render_context_render()` must not run concurrently on the
         /// immediate context while this method executes.
-        pub fn readback_rgba(&self) -> Result<CpuFrame, SurfaceError> {
+        pub fn readback_bgra(&self) -> Result<CpuFrame, SurfaceError> {
             let (Some(render_tex), Some(staging_tex)) = (&self.render_tex, &self.staging_tex)
             else {
                 return Err(SurfaceError::InvalidDimensions {
@@ -252,17 +253,11 @@ mod d3d11 {
                     let src_row =
                         std::slice::from_raw_parts(src_base.add(y * src_pitch), dst_stride);
                     let dst_row = &mut pixels[y * dst_stride..(y + 1) * dst_stride];
-                    // Convert BGRA8 -> RGBA8 with opaque alpha.
-                    for (src_px, dst_px) in src_row
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
-                    {
-                        dst_px[0] = src_px[2];
-                        dst_px[1] = src_px[1];
-                        dst_px[2] = src_px[0];
-                        dst_px[3] = 255;
+                    // Keep native BGRA8 channel order; force opaque alpha so video
+                    // never punches transparent holes into the GPUI window surface.
+                    dst_row.copy_from_slice(src_row);
+                    for px in dst_row.as_chunks_mut::<4>().0 {
+                        px[3] = 255;
                     }
                 }
 
@@ -338,7 +333,7 @@ impl D3d11Surface {
     pub fn ensure_size(&mut self, _width: u32, _height: u32) -> Result<(), SurfaceError> {
         Err(SurfaceError::UnsupportedPlatform)
     }
-    pub fn readback_rgba(&self) -> Result<CpuFrame, SurfaceError> {
+    pub fn readback_bgra(&self) -> Result<CpuFrame, SurfaceError> {
         Err(SurfaceError::UnsupportedPlatform)
     }
 }

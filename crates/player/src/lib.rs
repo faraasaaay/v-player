@@ -19,7 +19,7 @@ use ffi::{
     MPV_RENDER_PARAM_D3D11_INIT_PARAMS, MPV_RENDER_PARAM_INVALID, MPV_RENDER_PARAM_RENDERER,
     MPV_RENDER_PARAM_SW_FORMAT, MPV_RENDER_PARAM_SW_POINTER, MPV_RENDER_PARAM_SW_SIZE,
     MPV_RENDER_PARAM_SW_STRIDE, MPV_RENDER_RENDERER_GPU_NEXT, MPV_RENDER_UPDATE_FRAME,
-    MPV_SW_FORMAT_RGB0, MpvApi, mpv_d3d11_fbo, mpv_d3d11_init_params, mpv_event_end_file,
+    MPV_SW_FORMAT_BGR0, MpvApi, mpv_d3d11_fbo, mpv_d3d11_init_params, mpv_event_end_file,
     mpv_event_property, mpv_handle, mpv_render_context, mpv_render_param,
 };
 
@@ -189,6 +189,8 @@ impl MpvPlayer {
         set_opt(&api, mpv, "demuxer-max-back-bytes", "75MiB")?;
         set_opt(&api, mpv, "cache", "yes")?;
         set_opt(&api, mpv, "tone-mapping", "auto")?;
+        set_opt(&api, mpv, "hr-seek", "yes")?;
+        set_opt(&api, mpv, "volume-max", "150")?;
 
         let init_rc = unsafe { (api.initialize)(mpv) };
         if init_rc < 0 {
@@ -554,7 +556,7 @@ fn run_render_loop(
                 tracing::warn!(error = %api.format_error(rc), "D3D11 render failed");
                 continue;
             }
-            surface.readback_rgba().ok()
+            surface.readback_bgra().ok()
         } else {
             let stride = (width as usize * 4 + 63) & !63;
             let required = stride * height as usize;
@@ -570,7 +572,7 @@ fn run_render_loop(
                 },
                 mpv_render_param {
                     param_type: MPV_RENDER_PARAM_SW_FORMAT,
-                    data: MPV_SW_FORMAT_RGB0.as_ptr() as *mut c_void,
+                    data: MPV_SW_FORMAT_BGR0.as_ptr() as *mut c_void,
                 },
                 mpv_render_param {
                     param_type: MPV_RENDER_PARAM_SW_STRIDE,

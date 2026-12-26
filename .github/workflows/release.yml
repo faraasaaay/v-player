@@ -3,6 +3,7 @@ name: release
 on:
   push:
     tags: ["v*.*.*"]
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -18,16 +19,34 @@ jobs:
       - name: Install Rust toolchain
         run: rustup toolchain install
 
-      - name: Verify tag matches app version on main
+      - name: Resolve and validate version
+        id: meta
         shell: pwsh
         run: |
-          git merge-base --is-ancestor $env:GITHUB_SHA origin/main
-          if ($LASTEXITCODE -ne 0) { throw "Tagged commit is not on main" }
           $meta = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
           $version = ($meta.packages | Where-Object name -eq 'app').version
-          if ("v$version" -ne $env:GITHUB_REF_NAME) {
-            throw "Tag $env:GITHUB_REF_NAME does not match version $version"
+          if ($env:GITHUB_EVENT_NAME -eq 'push') {
+            git merge-base --is-ancestor $env:GITHUB_SHA origin/main
+            if ($LASTEXITCODE -ne 0) { throw "Tagged commit is not on main" }
+            if ("v$version" -ne $env:GITHUB_REF_NAME) {
+              throw "Tag $env:GITHUB_REF_NAME does not match version $version"
+            }
+            $tag = $env:GITHUB_REF_NAME
+          } else {
+            $tag = "v$version"
           }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          Write-Host "Releasing $tag ($version)"
+
+      - name: Setup .NET SDK for Velopack CLI
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Install Velopack CLI (vpk)
+        shell: pwsh
+        run: dotnet tool update -g vpk
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -51,16 +70,18 @@ jobs:
         env:
           OPENSUBTITLES_API_KEY: ${{ secrets.OPENSUBTITLES_API_KEY }}
 
-      - name: Package release artifacts
+      - name: Package portable zip and Velopack installer
         shell: pwsh
-        run: ./scripts/package.ps1 -Installer
+        run: ./scripts/package.ps1 -Installer -Version "${{ steps.meta.outputs.version }}"
 
       - name: Publish GitHub Release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
           $files = (Get-ChildItem release -File).FullName
           $extra = @()
-          if ($env:GITHUB_REF_NAME.Contains('-')) { $extra += '--prerelease' }
-          gh release create $env:GITHUB_REF_NAME $files --verify-tag --generate-notes @extra
+          if ($tag.Contains('-')) { $extra += '--prerelease' }
+          if ($env:GITHUB_EVENT_NAME -eq 'push') { $extra += '--verify-tag' }
+          gh release create $tag $files --generate-notes @extra
