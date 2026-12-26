@@ -13,9 +13,9 @@ use v_player_surface::{CpuFrame, D3d11Surface, SurfaceBackend};
 use ffi::{
     MPV_END_FILE_REASON_ERROR, MPV_EVENT_END_FILE, MPV_EVENT_FILE_LOADED, MPV_EVENT_NONE,
     MPV_EVENT_PROPERTY_CHANGE, MPV_EVENT_SHUTDOWN, MPV_EVENT_VIDEO_RECONFIG, MPV_FORMAT_DOUBLE,
-    MPV_FORMAT_FLAG, MPV_FORMAT_STRING, MPV_RENDER_API_TYPE_D3D11, MPV_RENDER_API_TYPE_SW,
-    MPV_RENDER_PARAM_ADVANCED_CONTROL, MPV_RENDER_PARAM_API_TYPE,
-    MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, MPV_RENDER_PARAM_D3D11_FBO,
+    MPV_FORMAT_FLAG, MPV_FORMAT_INT64, MPV_FORMAT_NONE, MPV_FORMAT_STRING,
+    MPV_RENDER_API_TYPE_D3D11, MPV_RENDER_API_TYPE_SW, MPV_RENDER_PARAM_ADVANCED_CONTROL,
+    MPV_RENDER_PARAM_API_TYPE, MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, MPV_RENDER_PARAM_D3D11_FBO,
     MPV_RENDER_PARAM_D3D11_INIT_PARAMS, MPV_RENDER_PARAM_INVALID, MPV_RENDER_PARAM_RENDERER,
     MPV_RENDER_PARAM_SW_FORMAT, MPV_RENDER_PARAM_SW_POINTER, MPV_RENDER_PARAM_SW_SIZE,
     MPV_RENDER_PARAM_SW_STRIDE, MPV_RENDER_RENDERER_GPU_NEXT, MPV_RENDER_UPDATE_FRAME,
@@ -37,6 +37,25 @@ pub enum PlayerError {
     ChannelClosed,
 }
 
+/// Stream kind for audio and subtitle tracks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackKind {
+    Audio,
+    Subtitle,
+}
+
+/// Metadata for a single audio or subtitle track reported by libmpv.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackInfo {
+    pub id: i64,
+    pub kind: TrackKind,
+    pub title: Option<String>,
+    pub lang: Option<String>,
+    pub codec: Option<String>,
+    pub selected: bool,
+    pub external: bool,
+}
+
 /// Playback lifecycle and observed property updates sent from the mpv worker
 /// thread to the UI thread.
 #[derive(Debug, Clone)]
@@ -51,11 +70,16 @@ pub enum PlayerEvent {
     Ended {
         error: Option<String>,
     },
+    EofReached(bool),
     Position(f64),
     Duration(f64),
     Paused(bool),
     Volume(f64),
     Muted(bool),
+    Speed(f64),
+    AudioDelay(f64),
+    SubDelay(f64),
+    TracksChanged(Vec<TrackInfo>),
     VideoSize {
         width: u32,
         height: u32,
@@ -74,6 +98,12 @@ enum PlayerCommand {
     SeekRelative(f64),
     SetVolume(f64),
     SetMuted(bool),
+    SetSpeed(f64),
+    SetAudioTrack(Option<i64>),
+    SetSubtitleTrack(Option<i64>),
+    LoadSubtitleFile(String),
+    SetAudioDelay(f64),
+    SetSubtitleDelay(f64),
     Stop,
     Shutdown,
 }
@@ -87,6 +117,12 @@ pub trait Player: Send {
     fn seek_relative(&self, seconds: f64) -> Result<(), PlayerError>;
     fn set_volume(&self, volume: f64) -> Result<(), PlayerError>;
     fn set_muted(&self, muted: bool) -> Result<(), PlayerError>;
+    fn set_speed(&self, speed: f64) -> Result<(), PlayerError>;
+    fn set_audio_track(&self, id: Option<i64>) -> Result<(), PlayerError>;
+    fn set_subtitle_track(&self, id: Option<i64>) -> Result<(), PlayerError>;
+    fn load_subtitle_file(&self, path: impl Into<String>) -> Result<(), PlayerError>;
+    fn set_audio_delay(&self, seconds: f64) -> Result<(), PlayerError>;
+    fn set_subtitle_delay(&self, seconds: f64) -> Result<(), PlayerError>;
     fn stop(&self) -> Result<(), PlayerError>;
     fn resize_surface(&self, width: u32, height: u32);
     fn poll_events(&self) -> Vec<PlayerEvent>;
@@ -101,6 +137,13 @@ const OBS_VOLUME: u64 = 4;
 const OBS_MUTE: u64 = 5;
 const OBS_HWDEC_CURRENT: u64 = 6;
 const OBS_MEDIA_TITLE: u64 = 7;
+const OBS_SPEED: u64 = 8;
+const OBS_AUDIO_DELAY: u64 = 9;
+const OBS_SUB_DELAY: u64 = 10;
+const OBS_TRACK_LIST: u64 = 11;
+const OBS_AID: u64 = 12;
+const OBS_SID: u64 = 13;
+const OBS_EOF_REACHED: u64 = 14;
 
 struct RenderSignal {
     dirty: AtomicBool,
@@ -191,6 +234,7 @@ impl MpvPlayer {
         set_opt(&api, mpv, "tone-mapping", "auto")?;
         set_opt(&api, mpv, "hr-seek", "yes")?;
         set_opt(&api, mpv, "volume-max", "150")?;
+        set_opt(&api, mpv, "sub-auto", "fuzzy")?;
 
         let init_rc = unsafe { (api.initialize)(mpv) };
         if init_rc < 0 {
@@ -212,6 +256,19 @@ impl MpvPlayer {
             MPV_FORMAT_STRING,
         );
         observe(&api, mpv, OBS_MEDIA_TITLE, "media-title", MPV_FORMAT_STRING);
+        observe(&api, mpv, OBS_SPEED, "speed", MPV_FORMAT_DOUBLE);
+        observe(&api, mpv, OBS_AUDIO_DELAY, "audio-delay", MPV_FORMAT_DOUBLE);
+        observe(&api, mpv, OBS_SUB_DELAY, "sub-delay", MPV_FORMAT_DOUBLE);
+        observe(
+            &api,
+            mpv,
+            OBS_TRACK_LIST,
+            "track-list/count",
+            MPV_FORMAT_NONE,
+        );
+        observe(&api, mpv, OBS_AID, "aid", MPV_FORMAT_NONE);
+        observe(&api, mpv, OBS_SID, "sid", MPV_FORMAT_NONE);
+        observe(&api, mpv, OBS_EOF_REACHED, "eof-reached", MPV_FORMAT_FLAG);
 
         let (render_ctx, d3d11_surface, backend) = match try_init_d3d11(&api, mpv) {
             Ok((ctx, surface)) => {
@@ -329,6 +386,30 @@ impl Player for MpvPlayer {
 
     fn set_muted(&self, muted: bool) -> Result<(), PlayerError> {
         self.send(PlayerCommand::SetMuted(muted))
+    }
+
+    fn set_speed(&self, speed: f64) -> Result<(), PlayerError> {
+        self.send(PlayerCommand::SetSpeed(speed.clamp(0.25, 4.0)))
+    }
+
+    fn set_audio_track(&self, id: Option<i64>) -> Result<(), PlayerError> {
+        self.send(PlayerCommand::SetAudioTrack(id))
+    }
+
+    fn set_subtitle_track(&self, id: Option<i64>) -> Result<(), PlayerError> {
+        self.send(PlayerCommand::SetSubtitleTrack(id))
+    }
+
+    fn load_subtitle_file(&self, path: impl Into<String>) -> Result<(), PlayerError> {
+        self.send(PlayerCommand::LoadSubtitleFile(path.into()))
+    }
+
+    fn set_audio_delay(&self, seconds: f64) -> Result<(), PlayerError> {
+        self.send(PlayerCommand::SetAudioDelay(seconds))
+    }
+
+    fn set_subtitle_delay(&self, seconds: f64) -> Result<(), PlayerError> {
+        self.send(PlayerCommand::SetSubtitleDelay(seconds))
     }
 
     fn stop(&self) -> Result<(), PlayerError> {
@@ -654,20 +735,22 @@ fn run_event_loop(
                     let s = format!("{secs:.3}");
                     send_command(&api, mpv, &["seek", &s, "relative"]);
                 }
-                PlayerCommand::SetVolume(vol) => {
-                    let mut v: c_double = vol;
-                    if let Ok(name) = CString::new("volume") {
-                        unsafe {
-                            (api.set_property)(
-                                mpv,
-                                name.as_ptr(),
-                                MPV_FORMAT_DOUBLE,
-                                (&mut v as *mut c_double).cast(),
-                            );
-                        }
-                    }
-                }
+                PlayerCommand::SetVolume(vol) => set_double(&api, mpv, "volume", vol),
                 PlayerCommand::SetMuted(muted) => set_flag(&api, mpv, "mute", muted),
+                PlayerCommand::SetSpeed(speed) => set_double(&api, mpv, "speed", speed),
+                PlayerCommand::SetAudioTrack(id) => match id {
+                    Some(id) => set_int64(&api, mpv, "aid", id),
+                    None => set_string(&api, mpv, "aid", "no"),
+                },
+                PlayerCommand::SetSubtitleTrack(id) => match id {
+                    Some(id) => set_int64(&api, mpv, "sid", id),
+                    None => set_string(&api, mpv, "sid", "no"),
+                },
+                PlayerCommand::LoadSubtitleFile(path) => {
+                    send_command(&api, mpv, &["sub-add", &path, "select"]);
+                }
+                PlayerCommand::SetAudioDelay(secs) => set_double(&api, mpv, "audio-delay", secs),
+                PlayerCommand::SetSubtitleDelay(secs) => set_double(&api, mpv, "sub-delay", secs),
                 PlayerCommand::Stop => {
                     send_command(&api, mpv, &["stop"]);
                 }
@@ -694,6 +777,7 @@ fn run_event_loop(
             MPV_EVENT_FILE_LOADED => {
                 let title = get_string(&api, mpv, "media-title").unwrap_or_default();
                 let _ = event_tx.send(PlayerEvent::FileLoaded { title });
+                let _ = event_tx.send(PlayerEvent::TracksChanged(read_tracks(&api, mpv)));
             }
             MPV_EVENT_END_FILE => {
                 let error = if !ev.data.is_null() {
@@ -773,6 +857,25 @@ fn run_event_loop(
                             }
                         }
                     }
+                    OBS_SPEED if prop.format == MPV_FORMAT_DOUBLE && !prop.data.is_null() => {
+                        let v = unsafe { *(prop.data as *const c_double) };
+                        let _ = event_tx.send(PlayerEvent::Speed(v));
+                    }
+                    OBS_AUDIO_DELAY if prop.format == MPV_FORMAT_DOUBLE && !prop.data.is_null() => {
+                        let v = unsafe { *(prop.data as *const c_double) };
+                        let _ = event_tx.send(PlayerEvent::AudioDelay(v));
+                    }
+                    OBS_SUB_DELAY if prop.format == MPV_FORMAT_DOUBLE && !prop.data.is_null() => {
+                        let v = unsafe { *(prop.data as *const c_double) };
+                        let _ = event_tx.send(PlayerEvent::SubDelay(v));
+                    }
+                    OBS_TRACK_LIST | OBS_AID | OBS_SID => {
+                        let _ = event_tx.send(PlayerEvent::TracksChanged(read_tracks(&api, mpv)));
+                    }
+                    OBS_EOF_REACHED if prop.format == MPV_FORMAT_FLAG && !prop.data.is_null() => {
+                        let v = unsafe { *(prop.data as *const c_int) != 0 };
+                        let _ = event_tx.send(PlayerEvent::EofReached(v));
+                    }
                     _ => {}
                 }
             }
@@ -807,6 +910,113 @@ fn set_flag(api: &MpvApi, mpv: *mut mpv_handle, name: &str, value: bool) {
             tracing::warn!(property = name, error = %api.format_error(rc), "set_flag failed");
         }
     }
+}
+
+fn set_double(api: &MpvApi, mpv: *mut mpv_handle, name: &str, value: f64) {
+    let mut v: c_double = value;
+    if let Ok(c_name) = CString::new(name) {
+        let rc = unsafe {
+            (api.set_property)(
+                mpv,
+                c_name.as_ptr(),
+                MPV_FORMAT_DOUBLE,
+                (&mut v as *mut c_double).cast(),
+            )
+        };
+        if rc < 0 {
+            tracing::warn!(property = name, error = %api.format_error(rc), "set_double failed");
+        }
+    }
+}
+
+fn set_int64(api: &MpvApi, mpv: *mut mpv_handle, name: &str, value: i64) {
+    let mut v: i64 = value;
+    if let Ok(c_name) = CString::new(name) {
+        let rc = unsafe {
+            (api.set_property)(
+                mpv,
+                c_name.as_ptr(),
+                MPV_FORMAT_INT64,
+                (&mut v as *mut i64).cast(),
+            )
+        };
+        if rc < 0 {
+            tracing::warn!(property = name, error = %api.format_error(rc), "set_int64 failed");
+        }
+    }
+}
+
+fn set_string(api: &MpvApi, mpv: *mut mpv_handle, name: &str, value: &str) {
+    if let (Ok(c_name), Ok(c_val)) = (CString::new(name), CString::new(value)) {
+        let rc = unsafe { (api.set_property_string)(mpv, c_name.as_ptr(), c_val.as_ptr()) };
+        if rc < 0 {
+            tracing::warn!(property = name, error = %api.format_error(rc), "set_string failed");
+        }
+    }
+}
+
+fn get_flag(api: &MpvApi, mpv: *mut mpv_handle, name: &str) -> Option<bool> {
+    let c_name = CString::new(name).ok()?;
+    let mut val: c_int = 0;
+    let rc = unsafe {
+        (api.get_property)(
+            mpv,
+            c_name.as_ptr(),
+            MPV_FORMAT_FLAG,
+            (&mut val as *mut c_int).cast(),
+        )
+    };
+    if rc < 0 { None } else { Some(val != 0) }
+}
+
+fn get_int64(api: &MpvApi, mpv: *mut mpv_handle, name: &str) -> Option<i64> {
+    let c_name = CString::new(name).ok()?;
+    let mut val: i64 = 0;
+    let rc = unsafe {
+        (api.get_property)(
+            mpv,
+            c_name.as_ptr(),
+            MPV_FORMAT_INT64,
+            (&mut val as *mut i64).cast(),
+        )
+    };
+    if rc < 0 { None } else { Some(val) }
+}
+
+fn read_tracks(api: &MpvApi, mpv: *mut mpv_handle) -> Vec<TrackInfo> {
+    let count = get_int64(api, mpv, "track-list/count").unwrap_or(0).max(0);
+    let mut tracks = Vec::new();
+    for i in 0..count {
+        let Some(kind_str) = get_string(api, mpv, &format!("track-list/{i}/type")) else {
+            continue;
+        };
+        let kind = match kind_str.as_str() {
+            "audio" => TrackKind::Audio,
+            "sub" => TrackKind::Subtitle,
+            _ => continue,
+        };
+        let Some(id) = get_int64(api, mpv, &format!("track-list/{i}/id")) else {
+            continue;
+        };
+        let title =
+            get_string(api, mpv, &format!("track-list/{i}/title")).filter(|s| !s.is_empty());
+        let lang = get_string(api, mpv, &format!("track-list/{i}/lang")).filter(|s| !s.is_empty());
+        let codec =
+            get_string(api, mpv, &format!("track-list/{i}/codec")).filter(|s| !s.is_empty());
+        let selected = get_flag(api, mpv, &format!("track-list/{i}/selected")).unwrap_or(false);
+        let external = get_flag(api, mpv, &format!("track-list/{i}/external")).unwrap_or(false);
+
+        tracks.push(TrackInfo {
+            id,
+            kind,
+            title,
+            lang,
+            codec,
+            selected,
+            external,
+        });
+    }
+    tracks
 }
 
 fn get_double(api: &MpvApi, mpv: *mut mpv_handle, name: &str) -> Option<f64> {

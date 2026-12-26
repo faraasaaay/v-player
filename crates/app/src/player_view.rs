@@ -19,7 +19,7 @@ use gpui_kit::{
 };
 use image::{Frame, RgbaImage};
 use smallvec::SmallVec;
-use v_player_core::{MpvPlayer, Player, PlayerEvent};
+use v_player_core::{MpvPlayer, Player, PlayerEvent, TrackInfo, TrackKind};
 use v_player_store::RecentItem;
 use v_player_surface::{CpuFrame, SurfaceBackend};
 
@@ -62,6 +62,14 @@ pub fn bind_shortcuts(cx: &mut App) {
     ]);
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SidePanel {
+    Audio,
+    Subtitles,
+}
+
+const SPEED_PRESETS: [f64; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+
 pub struct PlayerView {
     player: Option<MpvPlayer>,
     backend: Option<SurfaceBackend>,
@@ -72,10 +80,16 @@ pub struct PlayerView {
     title: Option<SharedString>,
     has_media: bool,
     paused: bool,
+    eof_reached: bool,
     position_secs: f64,
     duration_secs: f64,
     volume: f64,
     muted: bool,
+    speed: f64,
+    audio_delay_secs: f64,
+    sub_delay_secs: f64,
+    tracks: Vec<TrackInfo>,
+    active_panel: Option<SidePanel>,
     video_size: Option<(u32, u32)>,
 
     current_frame: Option<Arc<RenderImage>>,
@@ -189,10 +203,16 @@ impl PlayerView {
             title: None,
             has_media: false,
             paused: false,
+            eof_reached: false,
             position_secs: 0.0,
             duration_secs: 0.0,
             volume: 100.0,
             muted: false,
+            speed: 1.0,
+            audio_delay_secs: 0.0,
+            sub_delay_secs: 0.0,
+            tracks: Vec::new(),
+            active_panel: None,
             video_size: None,
             current_frame: None,
             retired_frames: Vec::new(),
@@ -261,12 +281,17 @@ impl PlayerView {
                             )));
                         }
                     }
+                    PlayerEvent::EofReached(eof) => self.eof_reached = eof,
                     PlayerEvent::Position(pos) if !self.seek_dragging => self.position_secs = pos,
                     PlayerEvent::Position(_) => {}
                     PlayerEvent::Duration(dur) => self.duration_secs = dur,
                     PlayerEvent::Paused(paused) => self.paused = paused,
                     PlayerEvent::Volume(vol) => self.volume = vol,
                     PlayerEvent::Muted(muted) => self.muted = muted,
+                    PlayerEvent::Speed(speed) => self.speed = speed,
+                    PlayerEvent::AudioDelay(delay) => self.audio_delay_secs = delay,
+                    PlayerEvent::SubDelay(delay) => self.sub_delay_secs = delay,
+                    PlayerEvent::TracksChanged(tracks) => self.tracks = tracks,
                     PlayerEvent::VideoSize { width, height } => {
                         self.video_size = Some((width, height));
                     }
@@ -291,6 +316,7 @@ impl PlayerView {
             || self.paused
             || self.seek_dragging
             || self.seek_hovered
+            || self.active_panel.is_some()
             || self.last_pointer_move.elapsed() < Duration::from_secs(2);
         if should_show != self.controls_visible {
             self.controls_visible = should_show;
@@ -319,8 +345,10 @@ impl PlayerView {
         self.error_message = None;
         self.has_media = true;
         self.paused = false;
+        self.eof_reached = false;
         self.position_secs = 0.0;
         self.duration_secs = 0.0;
+        self.tracks.clear();
         self.last_pointer_move = Instant::now();
         self.controls_visible = true;
 
@@ -405,13 +433,67 @@ impl PlayerView {
         }
     }
 
-    fn on_toggle_pause(&mut self, _: &TogglePause, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(player) = &self.player {
-            let _ = player.toggle_pause();
+    fn toggle_pause(&mut self, cx: &mut Context<Self>) {
+        if !self.has_media {
+            return;
+        }
+        let Some(player) = &self.player else {
+            return;
+        };
+        if self.eof_reached && self.paused {
+            let _ = player.seek_absolute(0.0);
+            self.position_secs = 0.0;
+            self.eof_reached = false;
+            self.paused = false;
+            let _ = player.set_paused(false);
+        } else {
+            let next = !self.paused;
+            self.paused = next;
+            let _ = player.set_paused(next);
         }
         self.last_pointer_move = Instant::now();
         self.controls_visible = true;
         cx.notify();
+    }
+
+    fn toggle_panel(&mut self, panel: SidePanel, cx: &mut Context<Self>) {
+        self.active_panel = if self.active_panel == Some(panel) {
+            None
+        } else {
+            Some(panel)
+        };
+        self.last_pointer_move = Instant::now();
+        self.controls_visible = true;
+        cx.notify();
+    }
+
+    fn prompt_open_subtitle(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Load subtitle file".into()),
+        });
+        cx.spawn(async move |weak, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let sub_path = path.to_string_lossy().into_owned();
+            let _ = weak.update(cx, |this, cx| {
+                if let Some(player) = &this.player {
+                    let _ = player.load_subtitle_file(sub_path);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn on_toggle_pause(&mut self, _: &TogglePause, _: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_pause(cx);
     }
 
     fn on_seek_back(&mut self, _: &SeekBack, _: &mut Window, cx: &mut Context<Self>) {
@@ -490,7 +572,10 @@ impl PlayerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if window.is_fullscreen() {
+        if self.active_panel.is_some() {
+            self.active_panel = None;
+            cx.notify();
+        } else if window.is_fullscreen() {
             window.toggle_fullscreen();
             cx.notify();
         }
@@ -522,10 +607,11 @@ impl PlayerView {
         id: &'static str,
         icon: LucideIcon,
         tooltip_text: &'static str,
-        palette: PlayerPalette,
+        active: bool,
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let palette = PlayerPalette::default();
         div()
             .id(id)
             .size(px(34.))
@@ -533,17 +619,304 @@ impl PlayerView {
             .items_center()
             .justify_center()
             .rounded(px(8.))
-            .text_color(palette.text.opacity(0.88))
+            .cursor_pointer()
+            .when(active, |s| s.bg(palette.downloaded.opacity(0.24)))
+            .text_color(if active {
+                palette.downloaded
+            } else {
+                palette.text.opacity(0.88)
+            })
             .hover(|s| s.bg(palette.raised).text_color(palette.played))
             .active(|s| s.bg(palette.track))
             .tooltip(move |window, cx| Tooltip::new(tooltip_text).build(window, cx))
             .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
                 on_click(this, window, cx);
             }))
+            .child(Icon::new(icon).size(px(18.)).text_color(if active {
+                palette.downloaded
+            } else {
+                palette.text.opacity(0.92)
+            }))
+    }
+
+    fn render_side_panel(&mut self, panel: SidePanel, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = PlayerPalette::default();
+        let is_audio = panel == SidePanel::Audio;
+        let audio_tracks: Vec<TrackInfo> = self
+            .tracks
+            .iter()
+            .filter(|t| t.kind == TrackKind::Audio)
+            .cloned()
+            .collect();
+        let sub_tracks: Vec<TrackInfo> = self
+            .tracks
+            .iter()
+            .filter(|t| t.kind == TrackKind::Subtitle)
+            .cloned()
+            .collect();
+        let any_sub_selected = sub_tracks.iter().any(|t| t.selected);
+        let speed = self.speed;
+        let delay = if is_audio {
+            self.audio_delay_secs
+        } else {
+            self.sub_delay_secs
+        };
+
+        v_flex()
+            .id("side-panel")
+            .w(px(300.))
+            .h_full()
+            .flex_shrink_0()
+            .bg(palette.panel)
+            .border_l_1()
+            .border_color(palette.panel_border)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
             .child(
-                Icon::new(icon)
-                    .size(px(18.))
-                    .text_color(palette.text.opacity(0.92)),
+                h_flex()
+                    .w_full()
+                    .px_3()
+                    .py_2p5()
+                    .items_center()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(palette.panel_border)
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(panel_tab(
+                                "tab-audio",
+                                "Audio",
+                                is_audio,
+                                palette,
+                                cx.listener(|this, _, _, cx| {
+                                    this.active_panel = Some(SidePanel::Audio);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(panel_tab(
+                                "tab-subtitles",
+                                "Subtitles",
+                                !is_audio,
+                                palette,
+                                cx.listener(|this, _, _, cx| {
+                                    this.active_panel = Some(SidePanel::Subtitles);
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("close-side-panel")
+                            .size(px(26.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(palette.raised))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.active_panel = None;
+                                cx.notify();
+                            }))
+                            .child(
+                                Icon::new(LucideIcon::X)
+                                    .size(px(14.))
+                                    .text_color(palette.secondary_text),
+                            ),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .p_3()
+                    .gap_4()
+                    .when(is_audio, |el| {
+                        el.child(
+                            v_flex()
+                                .gap_2()
+                                .child(section_label("Playback speed", palette))
+                                .child(h_flex().flex_wrap().gap_1p5().children(
+                                    SPEED_PRESETS.into_iter().map(|preset| {
+                                        let selected = (speed - preset).abs() < 0.01;
+                                        let id = ElementId::Name(SharedString::from(format!(
+                                            "speed-{preset}"
+                                        )));
+                                        div()
+                                            .id(id)
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded(px(6.))
+                                            .cursor_pointer()
+                                            .text_size(px(12.))
+                                            .bg(if selected {
+                                                palette.downloaded.opacity(0.28)
+                                            } else {
+                                                palette.raised
+                                            })
+                                            .text_color(if selected {
+                                                palette.played
+                                            } else {
+                                                palette.text
+                                            })
+                                            .hover(|s| s.bg(palette.track))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.speed = preset;
+                                                if let Some(player) = &this.player {
+                                                    let _ = player.set_speed(preset);
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child(format_speed(preset))
+                                    }),
+                                )),
+                        )
+                        .child(
+                            v_flex()
+                                .gap_1p5()
+                                .child(section_label("Audio tracks", palette))
+                                .when(audio_tracks.is_empty(), |list| {
+                                    list.child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(palette.secondary_text)
+                                            .px_2()
+                                            .py_1()
+                                            .child("No audio tracks detected."),
+                                    )
+                                })
+                                .children(audio_tracks.into_iter().map(|track| {
+                                    let id = track.id;
+                                    let label = format_track_label(&track, "Audio");
+                                    let detail = format_track_detail(&track);
+                                    let selected = track.selected;
+                                    track_row(
+                                        ElementId::Name(SharedString::from(format!("aid-{id}"))),
+                                        label,
+                                        detail,
+                                        selected,
+                                        palette,
+                                        cx.listener(move |this, _, _, cx| {
+                                            if let Some(player) = &this.player {
+                                                let _ = player.set_audio_track(Some(id));
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
+                                })),
+                        )
+                        .child(delay_controls(
+                            "Audio delay",
+                            delay,
+                            palette,
+                            cx.listener(|this, _, _, cx| {
+                                let next = ((this.audio_delay_secs - 0.1) * 100.0).round() / 100.0;
+                                this.audio_delay_secs = next;
+                                if let Some(player) = &this.player {
+                                    let _ = player.set_audio_delay(next);
+                                }
+                                cx.notify();
+                            }),
+                            cx.listener(|this, _, _, cx| {
+                                this.audio_delay_secs = 0.0;
+                                if let Some(player) = &this.player {
+                                    let _ = player.set_audio_delay(0.0);
+                                }
+                                cx.notify();
+                            }),
+                            cx.listener(|this, _, _, cx| {
+                                let next = ((this.audio_delay_secs + 0.1) * 100.0).round() / 100.0;
+                                this.audio_delay_secs = next;
+                                if let Some(player) = &this.player {
+                                    let _ = player.set_audio_delay(next);
+                                }
+                                cx.notify();
+                            }),
+                        ))
+                    })
+                    .when(!is_audio, |el| {
+                        el.child(
+                            v_flex()
+                                .gap_1p5()
+                                .child(section_label("Subtitle tracks", palette))
+                                .child(track_row(
+                                    ElementId::Name("sid-off".into()),
+                                    "Off".to_string(),
+                                    String::new(),
+                                    !any_sub_selected,
+                                    palette,
+                                    cx.listener(|this, _, _, cx| {
+                                        if let Some(player) = &this.player {
+                                            let _ = player.set_subtitle_track(None);
+                                        }
+                                        cx.notify();
+                                    }),
+                                ))
+                                .children(sub_tracks.into_iter().map(|track| {
+                                    let id = track.id;
+                                    let label = format_track_label(&track, "Subtitle");
+                                    let detail = format_track_detail(&track);
+                                    let selected = track.selected;
+                                    track_row(
+                                        ElementId::Name(SharedString::from(format!("sid-{id}"))),
+                                        label,
+                                        detail,
+                                        selected,
+                                        palette,
+                                        cx.listener(move |this, _, _, cx| {
+                                            if let Some(player) = &this.player {
+                                                let _ = player.set_subtitle_track(Some(id));
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
+                                })),
+                        )
+                        .child(
+                            Button::new("load-sub-file")
+                                .label("Load subtitle file…")
+                                .icon(
+                                    Icon::new(LucideIcon::FolderOpen)
+                                        .size(px(14.))
+                                        .text_color(palette.text),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.prompt_open_subtitle(cx);
+                                })),
+                        )
+                        .child(delay_controls(
+                            "Subtitle delay",
+                            delay,
+                            palette,
+                            cx.listener(|this, _, _, cx| {
+                                let next = ((this.sub_delay_secs - 0.1) * 100.0).round() / 100.0;
+                                this.sub_delay_secs = next;
+                                if let Some(player) = &this.player {
+                                    let _ = player.set_subtitle_delay(next);
+                                }
+                                cx.notify();
+                            }),
+                            cx.listener(|this, _, _, cx| {
+                                this.sub_delay_secs = 0.0;
+                                if let Some(player) = &this.player {
+                                    let _ = player.set_subtitle_delay(0.0);
+                                }
+                                cx.notify();
+                            }),
+                            cx.listener(|this, _, _, cx| {
+                                let next = ((this.sub_delay_secs + 0.1) * 100.0).round() / 100.0;
+                                this.sub_delay_secs = next;
+                                if let Some(player) = &this.player {
+                                    let _ = player.set_subtitle_delay(next);
+                                }
+                                cx.notify();
+                            }),
+                        ))
+                    }),
             )
     }
 
@@ -832,7 +1205,7 @@ impl PlayerView {
         };
         let is_expanded = self.seek_hovered || self.seek_dragging;
         let track_height = if is_expanded { px(6.) } else { px(4.) };
-        let play_icon = if self.paused {
+        let play_icon = if self.paused || self.eof_reached {
             LucideIcon::Play
         } else {
             LucideIcon::Pause
@@ -871,7 +1244,7 @@ impl PlayerView {
         div().w_full().flex().justify_center().px_6().pb_5().child(
             v_flex()
                 .w_full()
-                .max_w(px(880.))
+                .max_w(px(960.))
                 .px_4()
                 .py_3()
                 .gap_2p5()
@@ -879,6 +1252,9 @@ impl PlayerView {
                 .bg(palette.panel.opacity(0.92))
                 .border_1()
                 .border_color(palette.panel_border)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
                 .child(
                     h_flex()
                         .w_full()
@@ -1010,7 +1386,7 @@ impl PlayerView {
                                     "mute-btn",
                                     vol_icon,
                                     "Mute / Unmute (M)",
-                                    palette,
+                                    self.muted,
                                     |this, _, cx| {
                                         let next = !this.muted;
                                         this.muted = next;
@@ -1042,7 +1418,7 @@ impl PlayerView {
                                     "skip-back-btn",
                                     LucideIcon::SkipBack,
                                     "Back 10s (Shift+←)",
-                                    palette,
+                                    false,
                                     |this, _, cx| {
                                         if let Some(player) = &this.player {
                                             let _ = player.seek_relative(-10.0);
@@ -1059,17 +1435,16 @@ impl PlayerView {
                                         .items_center()
                                         .justify_center()
                                         .rounded_full()
+                                        .cursor_pointer()
                                         .bg(palette.played)
                                         .hover(|s| s.opacity(0.9))
-                                        .active(|s| s.opacity(0.8))
+                                        .active(|s| s.opacity(0.75))
                                         .tooltip(|window, cx| {
                                             Tooltip::new("Play / Pause (Space)").build(window, cx)
                                         })
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            if let Some(player) = &this.player {
-                                                let _ = player.toggle_pause();
-                                            }
-                                            cx.notify();
+                                            cx.stop_propagation();
+                                            this.toggle_pause(cx);
                                         }))
                                         .child(
                                             Icon::new(play_icon)
@@ -1081,7 +1456,7 @@ impl PlayerView {
                                     "skip-forward-btn",
                                     LucideIcon::SkipForward,
                                     "Forward 10s (Shift+→)",
-                                    palette,
+                                    false,
                                     |this, _, cx| {
                                         if let Some(player) = &this.player {
                                             let _ = player.seek_relative(10.0);
@@ -1096,7 +1471,7 @@ impl PlayerView {
                                 .flex_1()
                                 .items_center()
                                 .justify_end()
-                                .gap_2()
+                                .gap_1p5()
                                 .child(
                                     div()
                                         .px_2()
@@ -1107,11 +1482,63 @@ impl PlayerView {
                                         .text_color(palette.secondary_text)
                                         .child(meta_text),
                                 )
+                                .child(
+                                    div()
+                                        .id("speed-cycle-btn")
+                                        .h(px(28.))
+                                        .px_2()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(6.))
+                                        .cursor_pointer()
+                                        .text_size(px(12.))
+                                        .text_color(palette.text.opacity(0.9))
+                                        .hover(|s| s.bg(palette.raised))
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new("Playback speed").build(window, cx)
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            let idx = SPEED_PRESETS
+                                                .iter()
+                                                .position(|p| (*p - this.speed).abs() < 0.01)
+                                                .unwrap_or(2);
+                                            let next =
+                                                SPEED_PRESETS[(idx + 1) % SPEED_PRESETS.len()];
+                                            this.speed = next;
+                                            if let Some(player) = &this.player {
+                                                let _ = player.set_speed(next);
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(format_speed(self.speed)),
+                                )
+                                .child(self.icon_button(
+                                    "audio-panel-btn",
+                                    LucideIcon::Languages,
+                                    "Audio & Speed",
+                                    self.active_panel == Some(SidePanel::Audio),
+                                    |this, _, cx| {
+                                        this.toggle_panel(SidePanel::Audio, cx);
+                                    },
+                                    cx,
+                                ))
+                                .child(self.icon_button(
+                                    "subtitles-panel-btn",
+                                    LucideIcon::Captions,
+                                    "Subtitles",
+                                    self.active_panel == Some(SidePanel::Subtitles),
+                                    |this, _, cx| {
+                                        this.toggle_panel(SidePanel::Subtitles, cx);
+                                    },
+                                    cx,
+                                ))
                                 .child(self.icon_button(
                                     "open-file-bar",
                                     LucideIcon::FolderOpen,
                                     "Open file (Ctrl+O)",
-                                    palette,
+                                    false,
                                     |this, _, cx| {
                                         this.prompt_open_file(cx);
                                     },
@@ -1121,7 +1548,7 @@ impl PlayerView {
                                     "fullscreen-btn",
                                     fs_icon,
                                     "Fullscreen (F)",
-                                    palette,
+                                    window.is_fullscreen(),
                                     |_, window, cx| {
                                         window.toggle_fullscreen();
                                         cx.notify();
@@ -1276,83 +1703,310 @@ impl Render for PlayerView {
             })
             .child(
                 // `min_h_0().overflow_hidden()` keeps the flex video slot from
-                // pushing controls below the bottom edge of the window.
-                div()
+                // pushing controls below the bottom edge of the window. The side
+                // panel sits beside the video so nothing hides the picture.
+                h_flex()
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .relative()
                     .overflow_hidden()
                     .bg(palette.video_surround)
-                    .child(if !self.has_media {
-                        self.render_start_screen(cx).into_any_element()
-                    } else if let Some(frame) = self.current_frame.clone() {
+                    .child(
                         div()
-                            .id("video-stage")
-                            .size_full()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .relative()
                             .overflow_hidden()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
-                                    if ev.click_count >= 2 {
-                                        window.toggle_fullscreen();
-                                    } else if let Some(player) = &this.player {
-                                        let _ = player.toggle_pause();
-                                    }
-                                    this.last_pointer_move = Instant::now();
-                                    this.controls_visible = true;
-                                    cx.notify();
-                                }),
-                            )
-                            .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
-                                let delta_y = match ev.delta {
-                                    ScrollDelta::Lines(p) => p.y,
-                                    ScrollDelta::Pixels(p) => f32::from(p.y) / 40.0,
-                                };
-                                if delta_y.abs() > 0.01 {
-                                    let step = if delta_y > 0.0 { 5.0 } else { -5.0 };
-                                    this.adjust_volume(step, window, cx);
-                                }
-                            }))
-                            .child(
-                                img(ImageSource::Render(frame))
-                                    .size_full()
-                                    .object_fit(ObjectFit::Contain),
-                            )
-                            .into_any_element()
-                    } else {
-                        v_flex()
-                            .size_full()
-                            .items_center()
-                            .justify_center()
-                            .gap_2()
-                            .child(
-                                Icon::new(LucideIcon::LoaderCircle)
-                                    .size(px(22.))
-                                    .text_color(palette.secondary_text),
-                            )
-                            .child(
+                            .bg(palette.video_surround)
+                            .child(if !self.has_media {
+                                self.render_start_screen(cx).into_any_element()
+                            } else if let Some(frame) = self.current_frame.clone() {
                                 div()
-                                    .text_size(px(14.))
-                                    .text_color(palette.secondary_text)
-                                    .child("Loading video…"),
-                            )
-                            .into_any_element()
-                    })
-                    .when(self.has_media && self.controls_visible, |el| {
-                        el.child(
-                            div()
-                                .absolute()
-                                .left_0()
-                                .right_0()
-                                .bottom_0()
-                                .child(self.render_controls(window, cx)),
-                        )
-                    }),
+                                    .id("video-stage")
+                                    .size_full()
+                                    .overflow_hidden()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                                            if ev.click_count >= 2 {
+                                                window.toggle_fullscreen();
+                                                this.last_pointer_move = Instant::now();
+                                                this.controls_visible = true;
+                                                cx.notify();
+                                            } else {
+                                                this.toggle_pause(cx);
+                                            }
+                                        }),
+                                    )
+                                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
+                                        let delta_y = match ev.delta {
+                                            ScrollDelta::Lines(p) => p.y,
+                                            ScrollDelta::Pixels(p) => f32::from(p.y) / 40.0,
+                                        };
+                                        if delta_y.abs() > 0.01 {
+                                            let step = if delta_y > 0.0 { 5.0 } else { -5.0 };
+                                            this.adjust_volume(step, window, cx);
+                                        }
+                                    }))
+                                    .child(
+                                        img(ImageSource::Render(frame))
+                                            .size_full()
+                                            .object_fit(ObjectFit::Contain),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                v_flex()
+                                    .size_full()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap_2()
+                                    .child(
+                                        Icon::new(LucideIcon::LoaderCircle)
+                                            .size(px(22.))
+                                            .text_color(palette.secondary_text),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(14.))
+                                            .text_color(palette.secondary_text)
+                                            .child("Loading video…"),
+                                    )
+                                    .into_any_element()
+                            })
+                            .when(self.has_media && self.controls_visible, |el| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .left_0()
+                                        .right_0()
+                                        .bottom_0()
+                                        .child(self.render_controls(window, cx)),
+                                )
+                            }),
+                    )
+                    .when_some(
+                        self.active_panel.filter(|_| self.has_media),
+                        |row, panel| row.child(self.render_side_panel(panel, cx)),
+                    ),
             )
+    }
+}
+
+fn panel_tab(
+    id: &'static str,
+    label: &'static str,
+    active: bool,
+    palette: PlayerPalette,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .px_2p5()
+        .py_1()
+        .rounded(px(6.))
+        .cursor_pointer()
+        .text_size(px(13.))
+        .font_weight(if active {
+            FontWeight::MEDIUM
+        } else {
+            FontWeight::NORMAL
+        })
+        .bg(if active {
+            palette.raised
+        } else {
+            gpui_kit::transparent_black()
+        })
+        .text_color(if active {
+            palette.played
+        } else {
+            palette.secondary_text
+        })
+        .hover(|s| s.text_color(palette.text))
+        .on_click(on_click)
+        .child(label)
+}
+
+fn section_label(text: &'static str, palette: PlayerPalette) -> impl IntoElement {
+    div()
+        .text_size(px(11.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(palette.secondary_text)
+        .child(text)
+}
+
+fn track_row(
+    id: ElementId,
+    label: String,
+    detail: String,
+    selected: bool,
+    palette: PlayerPalette,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    h_flex()
+        .id(id)
+        .w_full()
+        .px_2p5()
+        .py_2()
+        .gap_2()
+        .rounded(px(6.))
+        .cursor_pointer()
+        .items_center()
+        .justify_between()
+        .bg(if selected {
+            palette.downloaded.opacity(0.2)
+        } else {
+            gpui_kit::transparent_black()
+        })
+        .hover(|s| s.bg(palette.raised))
+        .on_click(on_click)
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(if selected {
+                            palette.played
+                        } else {
+                            palette.text
+                        })
+                        .truncate()
+                        .child(label),
+                )
+                .when(!detail.is_empty(), |col| {
+                    col.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(palette.secondary_text)
+                            .truncate()
+                            .child(detail),
+                    )
+                }),
+        )
+        .when(selected, |row| {
+            row.child(
+                Icon::new(LucideIcon::Check)
+                    .size(px(14.))
+                    .text_color(palette.downloaded),
+            )
+        })
+}
+
+fn delay_controls(
+    label: &'static str,
+    delay_secs: f64,
+    palette: PlayerPalette,
+    on_minus: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+    on_reset: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+    on_plus: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let ms = (delay_secs * 1000.0).round() as i64;
+    let ms_text = if ms == 0 {
+        "0 ms".to_string()
+    } else if ms > 0 {
+        format!("+{ms} ms")
+    } else {
+        format!("{ms} ms")
+    };
+    let id_prefix = label.replace(' ', "-").to_ascii_lowercase();
+
+    v_flex()
+        .gap_1p5()
+        .child(section_label(label, palette))
+        .child(
+            h_flex()
+                .gap_1p5()
+                .items_center()
+                .child(
+                    div()
+                        .id(ElementId::Name(SharedString::from(format!(
+                            "{id_prefix}-minus"
+                        ))))
+                        .px_2p5()
+                        .py_1()
+                        .rounded(px(6.))
+                        .bg(palette.raised)
+                        .cursor_pointer()
+                        .text_size(px(12.))
+                        .text_color(palette.text)
+                        .hover(|s| s.bg(palette.track))
+                        .on_click(on_minus)
+                        .child("-100"),
+                )
+                .child(
+                    div()
+                        .id(ElementId::Name(SharedString::from(format!(
+                            "{id_prefix}-reset"
+                        ))))
+                        .flex_1()
+                        .py_1()
+                        .rounded(px(6.))
+                        .bg(palette.window_bg)
+                        .cursor_pointer()
+                        .flex()
+                        .justify_center()
+                        .text_size(px(12.))
+                        .text_color(palette.text)
+                        .hover(|s| s.bg(palette.raised))
+                        .on_click(on_reset)
+                        .child(ms_text),
+                )
+                .child(
+                    div()
+                        .id(ElementId::Name(SharedString::from(format!(
+                            "{id_prefix}-plus"
+                        ))))
+                        .px_2p5()
+                        .py_1()
+                        .rounded(px(6.))
+                        .bg(palette.raised)
+                        .cursor_pointer()
+                        .text_size(px(12.))
+                        .text_color(palette.text)
+                        .hover(|s| s.bg(palette.track))
+                        .on_click(on_plus)
+                        .child("+100"),
+                ),
+        )
+}
+
+fn format_track_label(track: &TrackInfo, fallback: &str) -> String {
+    if let Some(title) = &track.title {
+        title.clone()
+    } else if let Some(lang) = &track.lang {
+        format!("{fallback} ({lang})")
+    } else {
+        format!("{fallback} {}", track.id)
+    }
+}
+
+fn format_track_detail(track: &TrackInfo) -> String {
+    let mut parts = Vec::new();
+    if let Some(lang) = &track.lang
+        && track.title.is_some()
+    {
+        parts.push(lang.clone());
+    }
+    if let Some(codec) = &track.codec {
+        parts.push(codec.to_ascii_uppercase());
+    }
+    if track.external {
+        parts.push("External".to_string());
+    }
+    parts.join(" · ")
+}
+
+fn format_speed(speed: f64) -> String {
+    if (speed.fract()).abs() < 0.01 {
+        format!("{}×", speed.round() as i32)
+    } else {
+        format!("{speed:.2}×").replace(".50×", ".5×")
     }
 }
 

@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: write
+  actions: read
 
 jobs:
   release:
@@ -15,9 +16,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-
-      - name: Install Rust toolchain
-        run: rustup toolchain install
 
       - name: Resolve and validate version
         id: meta
@@ -39,6 +37,68 @@ jobs:
           "tag=$tag" >> $env:GITHUB_OUTPUT
           Write-Host "Releasing $tag ($version)"
 
+      - name: Try reusing CI artifact for this commit
+        id: reuse
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $runId = gh run list `
+            --workflow ci.yml `
+            --commit $env:GITHUB_SHA `
+            --status success `
+            --limit 1 `
+            --json databaseId `
+            --jq '.[0].databaseId // ""'
+          if ($runId) {
+            Write-Host "Found passing ci.yml run $runId for $env:GITHUB_SHA; downloading artifact..."
+            New-Item -ItemType Directory -Force -Path dist | Out-Null
+            gh run download $runId --name v-player-windows-x64 --dir dist
+            if ((Test-Path 'dist\v-player.exe') -and (Test-Path 'dist\libmpv-2.dll')) {
+              "reused=true" >> $env:GITHUB_OUTPUT
+              Write-Host "Reused CI artifact successfully (skipping duplicate Rust build)."
+              exit 0
+            }
+          }
+          "reused=false" >> $env:GITHUB_OUTPUT
+          Write-Host "No reusable CI artifact found; will build from source."
+
+      - name: Install Rust toolchain
+        if: steps.reuse.outputs.reused != 'true'
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+        if: steps.reuse.outputs.reused != 'true'
+        with:
+          shared-key: windows-release
+          save-if: false
+
+      - uses: actions/cache@v4
+        if: steps.reuse.outputs.reused != 'true'
+        with:
+          path: vendor/mpv
+          key: mpv-${{ hashFiles('scripts/fetch-libmpv.ps1') }}
+
+      - name: Fetch and verify libmpv (LGPL x86_64)
+        if: steps.reuse.outputs.reused != 'true'
+        shell: pwsh
+        run: ./scripts/fetch-libmpv.ps1
+
+      - name: Test
+        if: steps.reuse.outputs.reused != 'true'
+        run: cargo test --workspace --locked
+
+      - name: Build release
+        if: steps.reuse.outputs.reused != 'true'
+        run: cargo build --release --locked
+        env:
+          OPENSUBTITLES_API_KEY: ${{ secrets.OPENSUBTITLES_API_KEY }}
+
+      - name: Prepare dist bundle from build
+        if: steps.reuse.outputs.reused != 'true'
+        shell: pwsh
+        run: ./scripts/package.ps1
+
       - name: Setup .NET SDK for Velopack CLI
         uses: actions/setup-dotnet@v4
         with:
@@ -48,31 +108,9 @@ jobs:
         shell: pwsh
         run: dotnet tool update -g vpk
 
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: windows-release
-          save-if: false
-
-      - uses: actions/cache@v4
-        with:
-          path: vendor/mpv
-          key: mpv-${{ hashFiles('scripts/fetch-libmpv.ps1') }}
-
-      - name: Fetch and verify libmpv (LGPL x86_64)
-        shell: pwsh
-        run: ./scripts/fetch-libmpv.ps1
-
-      - name: Test
-        run: cargo test --workspace --locked
-
-      - name: Build release
-        run: cargo build --release --locked
-        env:
-          OPENSUBTITLES_API_KEY: ${{ secrets.OPENSUBTITLES_API_KEY }}
-
       - name: Package portable zip and Velopack installer
         shell: pwsh
-        run: ./scripts/package.ps1 -Installer -Version "${{ steps.meta.outputs.version }}"
+        run: ./scripts/package.ps1 -Installer -Version "${{ steps.meta.outputs.version }}" -UseExistingDist
 
       - name: Publish GitHub Release
         shell: pwsh
