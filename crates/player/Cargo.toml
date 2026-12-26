@@ -1,0 +1,15 @@
+[package]
+name = "v-player-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+crossbeam-channel.workspace = true
+libloading.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+v-player-surface.workspace = true

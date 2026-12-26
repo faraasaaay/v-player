@@ -1,0 +1,60 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/app",
+    "crates/player",
+    "crates/surface",
+    "crates/net",
+    "crates/subtitles",
+    "crates/store",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+# Internal crates
+v-player-core = { path = "crates/player" }
+v-player-surface = { path = "crates/surface" }
+v-player-store = { path = "crates/store" }
+
+# UI
+gpui-kit = "1.0.0"
+
+# Media / OS
+libloading = "0.8"
+crossbeam-channel = "0.5"
+image = { version = "0.25", default-features = false }
+smallvec = "1"
+
+# Windows D3D11 (aligned with gpui-kit / gpui 0.3)
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_System_LibraryLoader",
+] }
+
+# Utilities
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+redundant_clone = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"

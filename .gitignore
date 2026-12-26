@@ -1,0 +1,9 @@
+/target/
+/vendor/
+/dist/
+/release/
+/.vscode/
+*.pdb
+*.log
+.DS_Store
+Thumbs.db

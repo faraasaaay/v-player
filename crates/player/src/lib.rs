@@ -1,0 +1,843 @@
+mod ffi;
+
+use std::ffi::{CStr, CString, c_double, c_int, c_void};
+use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+
+use crossbeam_channel::{Receiver, Sender, unbounded};
+use thiserror::Error;
+use v_player_surface::{CpuFrame, D3d11Surface, SurfaceBackend};
+
+use ffi::{
+    MPV_END_FILE_REASON_ERROR, MPV_EVENT_END_FILE, MPV_EVENT_FILE_LOADED, MPV_EVENT_NONE,
+    MPV_EVENT_PROPERTY_CHANGE, MPV_EVENT_SHUTDOWN, MPV_EVENT_VIDEO_RECONFIG, MPV_FORMAT_DOUBLE,
+    MPV_FORMAT_FLAG, MPV_FORMAT_STRING, MPV_RENDER_API_TYPE_D3D11, MPV_RENDER_API_TYPE_SW,
+    MPV_RENDER_PARAM_ADVANCED_CONTROL, MPV_RENDER_PARAM_API_TYPE,
+    MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, MPV_RENDER_PARAM_D3D11_FBO,
+    MPV_RENDER_PARAM_D3D11_INIT_PARAMS, MPV_RENDER_PARAM_INVALID, MPV_RENDER_PARAM_RENDERER,
+    MPV_RENDER_PARAM_SW_FORMAT, MPV_RENDER_PARAM_SW_POINTER, MPV_RENDER_PARAM_SW_SIZE,
+    MPV_RENDER_PARAM_SW_STRIDE, MPV_RENDER_RENDERER_GPU_NEXT, MPV_RENDER_UPDATE_FRAME,
+    MPV_SW_FORMAT_RGB0, MpvApi, mpv_d3d11_fbo, mpv_d3d11_init_params, mpv_event_end_file,
+    mpv_event_property, mpv_handle, mpv_render_context, mpv_render_param,
+};
+
+#[derive(Debug, Error)]
+pub enum PlayerError {
+    #[error("libmpv DLL not found: {detail}")]
+    LibraryNotFound { detail: String },
+    #[error("failed to create mpv instance")]
+    CreateFailed,
+    #[error("mpv error: {0}")]
+    Mpv(String),
+    #[error("failed to initialize render context: {0}")]
+    RenderInit(String),
+    #[error("player command channel closed")]
+    ChannelClosed,
+}
+
+/// Playback lifecycle and observed property updates sent from the mpv worker
+/// thread to the UI thread.
+#[derive(Debug, Clone)]
+pub enum PlayerEvent {
+    BackendReady {
+        backend: SurfaceBackend,
+        api_version: (u16, u16),
+    },
+    FileLoaded {
+        title: String,
+    },
+    Ended {
+        error: Option<String>,
+    },
+    Position(f64),
+    Duration(f64),
+    Paused(bool),
+    Volume(f64),
+    Muted(bool),
+    VideoSize {
+        width: u32,
+        height: u32,
+    },
+    HwdecActive(Option<String>),
+    Error(String),
+}
+
+/// Commands posted asynchronously from the UI thread to the mpv worker thread.
+#[derive(Debug)]
+enum PlayerCommand {
+    Load(String),
+    SetPaused(bool),
+    TogglePause,
+    SeekAbsolute(f64),
+    SeekRelative(f64),
+    SetVolume(f64),
+    SetMuted(bool),
+    Stop,
+    Shutdown,
+}
+
+/// Stable backend-agnostic interface used by the GPUI app crate.
+pub trait Player: Send {
+    fn load(&self, source: impl Into<String>) -> Result<(), PlayerError>;
+    fn set_paused(&self, paused: bool) -> Result<(), PlayerError>;
+    fn toggle_pause(&self) -> Result<(), PlayerError>;
+    fn seek_absolute(&self, seconds: f64) -> Result<(), PlayerError>;
+    fn seek_relative(&self, seconds: f64) -> Result<(), PlayerError>;
+    fn set_volume(&self, volume: f64) -> Result<(), PlayerError>;
+    fn set_muted(&self, muted: bool) -> Result<(), PlayerError>;
+    fn stop(&self) -> Result<(), PlayerError>;
+    fn resize_surface(&self, width: u32, height: u32);
+    fn poll_events(&self) -> Vec<PlayerEvent>;
+    fn take_latest_frame(&self) -> Option<CpuFrame>;
+    fn backend(&self) -> SurfaceBackend;
+}
+
+const OBS_TIME_POS: u64 = 1;
+const OBS_DURATION: u64 = 2;
+const OBS_PAUSE: u64 = 3;
+const OBS_VOLUME: u64 = 4;
+const OBS_MUTE: u64 = 5;
+const OBS_HWDEC_CURRENT: u64 = 6;
+const OBS_MEDIA_TITLE: u64 = 7;
+
+struct RenderSignal {
+    dirty: AtomicBool,
+    stop: AtomicBool,
+    lock: Mutex<()>,
+    cvar: Condvar,
+}
+
+impl RenderSignal {
+    fn new() -> Self {
+        Self {
+            dirty: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+            lock: Mutex::new(()),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn notify_frame(&self) {
+        let _guard = self.lock.lock();
+        self.dirty.store(true, Ordering::Release);
+        self.cvar.notify_one();
+    }
+
+    fn request_stop(&self) {
+        let _guard = self.lock.lock();
+        self.stop.store(true, Ordering::Release);
+        self.cvar.notify_all();
+    }
+}
+
+unsafe extern "C" fn on_render_update(cb_ctx: *mut c_void) {
+    if cb_ctx.is_null() {
+        return;
+    }
+    // Never call libmpv APIs inside this callback; only wake the render thread.
+    let signal = unsafe { &*(cb_ctx as *const RenderSignal) };
+    signal.notify_frame();
+}
+
+struct SendMpvHandle(*mut mpv_handle);
+unsafe impl Send for SendMpvHandle {}
+
+struct SendRenderCtx(*mut mpv_render_context);
+unsafe impl Send for SendRenderCtx {}
+
+/// Live libmpv player running event and render loops on dedicated background threads.
+pub struct MpvPlayer {
+    cmd_tx: Sender<PlayerCommand>,
+    event_rx: Receiver<PlayerEvent>,
+    target_size: Arc<Mutex<(u32, u32)>>,
+    latest_frame: Arc<Mutex<Option<CpuFrame>>>,
+    signal: Arc<RenderSignal>,
+    backend: SurfaceBackend,
+    render_thread: Option<JoinHandle<()>>,
+    event_thread: Option<JoinHandle<()>>,
+    api: Arc<MpvApi>,
+    mpv_raw: usize,
+}
+
+impl MpvPlayer {
+    /// Attempts to load `libmpv-2.dll`, initialize mpv with hardware-safe
+    /// defaults, and prefer the D3D11 render API with software fallback.
+    pub fn spawn(initial_width: u32, initial_height: u32) -> Result<Self, PlayerError> {
+        let api = Arc::new(MpvApi::load()?);
+        let packed_ver = unsafe { (api.client_api_version)() };
+        let api_version = ((packed_ver >> 16) as u16, (packed_ver & 0xffff) as u16);
+        tracing::info!(
+            major = api_version.0,
+            minor = api_version.1,
+            "libmpv client API version"
+        );
+
+        let mpv = unsafe { (api.create)() };
+        if mpv.is_null() {
+            return Err(PlayerError::CreateFailed);
+        }
+
+        // Configure options suitable for embedded playback on Windows 11 iGPUs.
+        set_opt(&api, mpv, "vo", "libmpv")?;
+        set_opt(&api, mpv, "hwdec", "auto-safe")?;
+        set_opt(&api, mpv, "keep-open", "yes")?;
+        set_opt(&api, mpv, "osd-level", "0")?;
+        set_opt(&api, mpv, "ytdl", "no")?;
+        set_opt(&api, mpv, "demuxer-max-bytes", "150MiB")?;
+        set_opt(&api, mpv, "demuxer-max-back-bytes", "75MiB")?;
+        set_opt(&api, mpv, "cache", "yes")?;
+        set_opt(&api, mpv, "tone-mapping", "auto")?;
+
+        let init_rc = unsafe { (api.initialize)(mpv) };
+        if init_rc < 0 {
+            unsafe { (api.terminate_destroy)(mpv) };
+            return Err(PlayerError::Mpv(api.format_error(init_rc)));
+        }
+
+        // Register property observers before starting the event thread.
+        observe(&api, mpv, OBS_TIME_POS, "time-pos", MPV_FORMAT_DOUBLE);
+        observe(&api, mpv, OBS_DURATION, "duration", MPV_FORMAT_DOUBLE);
+        observe(&api, mpv, OBS_PAUSE, "pause", MPV_FORMAT_FLAG);
+        observe(&api, mpv, OBS_VOLUME, "volume", MPV_FORMAT_DOUBLE);
+        observe(&api, mpv, OBS_MUTE, "mute", MPV_FORMAT_FLAG);
+        observe(
+            &api,
+            mpv,
+            OBS_HWDEC_CURRENT,
+            "hwdec-current",
+            MPV_FORMAT_STRING,
+        );
+        observe(&api, mpv, OBS_MEDIA_TITLE, "media-title", MPV_FORMAT_STRING);
+
+        let (render_ctx, d3d11_surface, backend) = match try_init_d3d11(&api, mpv) {
+            Ok((ctx, surface)) => {
+                tracing::info!(
+                    warp = surface.is_warp(),
+                    "using D3D11 libmpv render backend"
+                );
+                (ctx, Some(surface), SurfaceBackend::D3d11)
+            }
+            Err(d3d_err) => {
+                tracing::warn!(
+                    error = %d3d_err,
+                    "D3D11 render backend unavailable; falling back to software renderer"
+                );
+                let ctx = init_software(&api, mpv).inspect_err(|_| {
+                    unsafe { (api.terminate_destroy)(mpv) };
+                })?;
+                (ctx, None, SurfaceBackend::Software)
+            }
+        };
+
+        let signal = Arc::new(RenderSignal::new());
+        unsafe {
+            (api.render_context_set_update_callback)(
+                render_ctx,
+                Some(on_render_update),
+                Arc::as_ptr(&signal) as *mut c_void,
+            );
+        }
+
+        let (cmd_tx, cmd_rx) = unbounded::<PlayerCommand>();
+        let (event_tx, event_rx) = unbounded::<PlayerEvent>();
+        let _ = event_tx.send(PlayerEvent::BackendReady {
+            backend,
+            api_version,
+        });
+
+        let target_size = Arc::new(Mutex::new((initial_width.max(16), initial_height.max(16))));
+        let latest_frame = Arc::new(Mutex::new(None));
+
+        let render_thread = {
+            let api = Arc::clone(&api);
+            let signal = Arc::clone(&signal);
+            let target_size = Arc::clone(&target_size);
+            let latest_frame = Arc::clone(&latest_frame);
+            let ctx = SendRenderCtx(render_ctx);
+            thread::Builder::new()
+                .name("mpv-render".into())
+                .spawn(move || {
+                    run_render_loop(api, ctx, d3d11_surface, signal, target_size, latest_frame);
+                })
+                .map_err(|e| PlayerError::RenderInit(e.to_string()))?
+        };
+
+        let event_thread = {
+            let api = Arc::clone(&api);
+            let handle = SendMpvHandle(mpv);
+            thread::Builder::new()
+                .name("mpv-events".into())
+                .spawn(move || {
+                    run_event_loop(api, handle, cmd_rx, event_tx);
+                })
+                .map_err(|e| PlayerError::Mpv(e.to_string()))?
+        };
+
+        Ok(Self {
+            cmd_tx,
+            event_rx,
+            target_size,
+            latest_frame,
+            signal,
+            backend,
+            render_thread: Some(render_thread),
+            event_thread: Some(event_thread),
+            api,
+            mpv_raw: mpv as usize,
+        })
+    }
+
+    fn send(&self, cmd: PlayerCommand) -> Result<(), PlayerError> {
+        self.cmd_tx
+            .send(cmd)
+            .map_err(|_| PlayerError::ChannelClosed)?;
+        unsafe {
+            (self.api.wakeup)(self.mpv_raw as *mut mpv_handle);
+        }
+        Ok(())
+    }
+}
+
+impl Player for MpvPlayer {
+    fn load(&self, source: impl Into<String>) -> Result<(), PlayerError> {
+        self.send(PlayerCommand::Load(source.into()))
+    }
+
+    fn set_paused(&self, paused: bool) -> Result<(), PlayerError> {
+        self.send(PlayerCommand::SetPaused(paused))
+    }
+
+    fn toggle_pause(&self) -> Result<(), PlayerError> {
+        self.send(PlayerCommand::TogglePause)
+    }
+
+    fn seek_absolute(&self, seconds: f64) -> Result<(), PlayerError> {
+        self.send(PlayerCommand::SeekAbsolute(seconds.max(0.0)))
+    }
+
+    fn seek_relative(&self, seconds: f64) -> Result<(), PlayerError> {
+        self.send(PlayerCommand::SeekRelative(seconds))
+    }
+
+    fn set_volume(&self, volume: f64) -> Result<(), PlayerError> {
+        self.send(PlayerCommand::SetVolume(volume.clamp(0.0, 150.0)))
+    }
+
+    fn set_muted(&self, muted: bool) -> Result<(), PlayerError> {
+        self.send(PlayerCommand::SetMuted(muted))
+    }
+
+    fn stop(&self) -> Result<(), PlayerError> {
+        self.send(PlayerCommand::Stop)
+    }
+
+    fn resize_surface(&self, width: u32, height: u32) {
+        let width = width.max(16);
+        let height = height.max(16);
+        if let Ok(mut guard) = self.target_size.lock()
+            && *guard != (width, height)
+        {
+            *guard = (width, height);
+            self.signal.notify_frame();
+        }
+    }
+
+    fn poll_events(&self) -> Vec<PlayerEvent> {
+        let mut events = Vec::new();
+        while let Ok(ev) = self.event_rx.try_recv() {
+            events.push(ev);
+        }
+        events
+    }
+
+    fn take_latest_frame(&self) -> Option<CpuFrame> {
+        self.latest_frame.lock().ok().and_then(|mut g| g.take())
+    }
+
+    fn backend(&self) -> SurfaceBackend {
+        self.backend
+    }
+}
+
+impl Drop for MpvPlayer {
+    fn drop(&mut self) {
+        // 1. Stop render thread and free mpv_render_context BEFORE mpv core.
+        self.signal.request_stop();
+        if let Some(handle) = self.render_thread.take() {
+            let _ = handle.join();
+        }
+
+        // 2. Ask event loop to quit and wake it from mpv_wait_event.
+        let _ = self.send(PlayerCommand::Shutdown);
+        if let Some(handle) = self.event_thread.take() {
+            let _ = handle.join();
+        }
+
+        // 3. Destroy mpv core after both threads have stopped.
+        unsafe {
+            (self.api.terminate_destroy)(self.mpv_raw as *mut mpv_handle);
+        }
+    }
+}
+
+fn set_opt(api: &MpvApi, mpv: *mut mpv_handle, key: &str, value: &str) -> Result<(), PlayerError> {
+    let k = CString::new(key).map_err(|e| PlayerError::Mpv(e.to_string()))?;
+    let v = CString::new(value).map_err(|e| PlayerError::Mpv(e.to_string()))?;
+    let rc = unsafe { (api.set_option_string)(mpv, k.as_ptr(), v.as_ptr()) };
+    if rc < 0 {
+        return Err(PlayerError::Mpv(format!(
+            "option {key}={value}: {}",
+            api.format_error(rc)
+        )));
+    }
+    Ok(())
+}
+
+fn observe(api: &MpvApi, mpv: *mut mpv_handle, id: u64, name: &str, format: c_int) {
+    if let Ok(c_name) = CString::new(name) {
+        let rc = unsafe { (api.observe_property)(mpv, id, c_name.as_ptr(), format) };
+        if rc < 0 {
+            tracing::warn!(property = name, error = %api.format_error(rc), "observe_property failed");
+        }
+    }
+}
+
+fn try_init_d3d11(
+    api: &MpvApi,
+    mpv: *mut mpv_handle,
+) -> Result<(*mut mpv_render_context, D3d11Surface), PlayerError> {
+    let surface = D3d11Surface::new().map_err(|e| PlayerError::RenderInit(e.to_string()))?;
+    let mut init_params = mpv_d3d11_init_params {
+        device: surface.raw_device(),
+    };
+    let mut advanced: c_int = 0;
+
+    // Prefer gpu-next (mpv 0.43+); retry without MPV_RENDER_PARAM_RENDERER for 0.42.
+    let mut params_next = [
+        mpv_render_param {
+            param_type: MPV_RENDER_PARAM_API_TYPE,
+            data: MPV_RENDER_API_TYPE_D3D11.as_ptr() as *mut c_void,
+        },
+        mpv_render_param {
+            param_type: MPV_RENDER_PARAM_D3D11_INIT_PARAMS,
+            data: (&mut init_params as *mut mpv_d3d11_init_params).cast(),
+        },
+        mpv_render_param {
+            param_type: MPV_RENDER_PARAM_RENDERER,
+            data: MPV_RENDER_RENDERER_GPU_NEXT.as_ptr() as *mut c_void,
+        },
+        mpv_render_param {
+            param_type: MPV_RENDER_PARAM_ADVANCED_CONTROL,
+            data: (&mut advanced as *mut c_int).cast(),
+        },
+        mpv_render_param {
+            param_type: MPV_RENDER_PARAM_INVALID,
+            data: ptr::null_mut(),
+        },
+    ];
+
+    let mut ctx: *mut mpv_render_context = ptr::null_mut();
+    let rc = unsafe { (api.render_context_create)(&mut ctx, mpv, params_next.as_mut_ptr()) };
+    if rc >= 0 && !ctx.is_null() {
+        return Ok((ctx, surface));
+    }
+
+    let mut params_default = [
+        mpv_render_param {
+            param_type: MPV_RENDER_PARAM_API_TYPE,
+            data: MPV_RENDER_API_TYPE_D3D11.as_ptr() as *mut c_void,
+        },
+        mpv_render_param {
+            param_type: MPV_RENDER_PARAM_D3D11_INIT_PARAMS,
+            data: (&mut init_params as *mut mpv_d3d11_init_params).cast(),
+        },
+        mpv_render_param {
+            param_type: MPV_RENDER_PARAM_ADVANCED_CONTROL,
+            data: (&mut advanced as *mut c_int).cast(),
+        },
+        mpv_render_param {
+            param_type: MPV_RENDER_PARAM_INVALID,
+            data: ptr::null_mut(),
+        },
+    ];
+    let rc = unsafe { (api.render_context_create)(&mut ctx, mpv, params_default.as_mut_ptr()) };
+    if rc < 0 || ctx.is_null() {
+        return Err(PlayerError::RenderInit(api.format_error(rc)));
+    }
+    Ok((ctx, surface))
+}
+
+fn init_software(
+    api: &MpvApi,
+    mpv: *mut mpv_handle,
+) -> Result<*mut mpv_render_context, PlayerError> {
+    let mut ctx: *mut mpv_render_context = ptr::null_mut();
+    let mut params = [
+        mpv_render_param {
+            param_type: MPV_RENDER_PARAM_API_TYPE,
+            data: MPV_RENDER_API_TYPE_SW.as_ptr() as *mut c_void,
+        },
+        mpv_render_param {
+            param_type: MPV_RENDER_PARAM_INVALID,
+            data: ptr::null_mut(),
+        },
+    ];
+    let rc = unsafe { (api.render_context_create)(&mut ctx, mpv, params.as_mut_ptr()) };
+    if rc < 0 || ctx.is_null() {
+        return Err(PlayerError::RenderInit(api.format_error(rc)));
+    }
+    Ok(ctx)
+}
+
+fn run_render_loop(
+    api: Arc<MpvApi>,
+    ctx: SendRenderCtx,
+    mut d3d11_surface: Option<D3d11Surface>,
+    signal: Arc<RenderSignal>,
+    target_size: Arc<Mutex<(u32, u32)>>,
+    latest_frame: Arc<Mutex<Option<CpuFrame>>>,
+) {
+    let mut sw_buf: Vec<u8> = Vec::new();
+    let render_ctx = ctx.0;
+
+    loop {
+        {
+            let guard = match signal.lock.lock() {
+                Ok(g) => g,
+                Err(_) => break,
+            };
+            drop(signal.cvar.wait_while(guard, |_| {
+                !signal.dirty.load(Ordering::Acquire) && !signal.stop.load(Ordering::Acquire)
+            }));
+        }
+
+        if signal.stop.load(Ordering::Acquire) {
+            break;
+        }
+        signal.dirty.store(false, Ordering::Release);
+
+        let flags = unsafe { (api.render_context_update)(render_ctx) };
+        if (flags & MPV_RENDER_UPDATE_FRAME) == 0 {
+            continue;
+        }
+
+        let (width, height) = target_size.lock().map(|g| *g).unwrap_or((1280, 720));
+        let mut block_for_target: c_int = 0;
+
+        let frame = if let Some(surface) = d3d11_surface.as_mut() {
+            if let Err(err) = surface.ensure_size(width, height) {
+                tracing::warn!(error = %err, "failed to resize D3D11 surface");
+                continue;
+            }
+            let Some(tex) = surface.raw_render_texture() else {
+                continue;
+            };
+            let mut fbo = mpv_d3d11_fbo { tex };
+            let mut params = [
+                mpv_render_param {
+                    param_type: MPV_RENDER_PARAM_D3D11_FBO,
+                    data: (&mut fbo as *mut mpv_d3d11_fbo).cast(),
+                },
+                mpv_render_param {
+                    param_type: MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
+                    data: (&mut block_for_target as *mut c_int).cast(),
+                },
+                mpv_render_param {
+                    param_type: MPV_RENDER_PARAM_INVALID,
+                    data: ptr::null_mut(),
+                },
+            ];
+            let rc = unsafe { (api.render_context_render)(render_ctx, params.as_mut_ptr()) };
+            if rc < 0 {
+                tracing::warn!(error = %api.format_error(rc), "D3D11 render failed");
+                continue;
+            }
+            surface.readback_rgba().ok()
+        } else {
+            let stride = (width as usize * 4 + 63) & !63;
+            let required = stride * height as usize;
+            if sw_buf.len() < required {
+                sw_buf.resize(required, 0);
+            }
+            let mut size = [width as c_int, height as c_int];
+            let mut stride_c = stride;
+            let mut params = [
+                mpv_render_param {
+                    param_type: MPV_RENDER_PARAM_SW_SIZE,
+                    data: size.as_mut_ptr().cast(),
+                },
+                mpv_render_param {
+                    param_type: MPV_RENDER_PARAM_SW_FORMAT,
+                    data: MPV_SW_FORMAT_RGB0.as_ptr() as *mut c_void,
+                },
+                mpv_render_param {
+                    param_type: MPV_RENDER_PARAM_SW_STRIDE,
+                    data: (&mut stride_c as *mut usize).cast(),
+                },
+                mpv_render_param {
+                    param_type: MPV_RENDER_PARAM_SW_POINTER,
+                    data: sw_buf.as_mut_ptr().cast(),
+                },
+                mpv_render_param {
+                    param_type: MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
+                    data: (&mut block_for_target as *mut c_int).cast(),
+                },
+                mpv_render_param {
+                    param_type: MPV_RENDER_PARAM_INVALID,
+                    data: ptr::null_mut(),
+                },
+            ];
+            let rc = unsafe { (api.render_context_render)(render_ctx, params.as_mut_ptr()) };
+            if rc < 0 {
+                tracing::warn!(error = %api.format_error(rc), "SW render failed");
+                continue;
+            }
+            let dst_stride = width as usize * 4;
+            let mut pixels = vec![0u8; dst_stride * height as usize];
+            for y in 0..height as usize {
+                let src_row = &sw_buf[y * stride..y * stride + dst_stride];
+                let dst_row = &mut pixels[y * dst_stride..(y + 1) * dst_stride];
+                dst_row.copy_from_slice(src_row);
+                for px in dst_row.chunks_exact_mut(4) {
+                    px[3] = 255;
+                }
+            }
+            Some(CpuFrame {
+                width,
+                height,
+                pixels,
+            })
+        };
+
+        if let Some(frame) = frame
+            && let Ok(mut guard) = latest_frame.lock()
+        {
+            *guard = Some(frame);
+        }
+    }
+
+    unsafe {
+        (api.render_context_set_update_callback)(render_ctx, None, ptr::null_mut());
+        (api.render_context_free)(render_ctx);
+    }
+}
+
+fn run_event_loop(
+    api: Arc<MpvApi>,
+    handle: SendMpvHandle,
+    cmd_rx: Receiver<PlayerCommand>,
+    event_tx: Sender<PlayerEvent>,
+) {
+    let mpv = handle.0;
+    let mut should_exit = false;
+
+    while !should_exit {
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            match cmd {
+                PlayerCommand::Load(source) => {
+                    send_command(&api, mpv, &["loadfile", &source, "replace"]);
+                    set_flag(&api, mpv, "pause", false);
+                }
+                PlayerCommand::SetPaused(paused) => set_flag(&api, mpv, "pause", paused),
+                PlayerCommand::TogglePause => {
+                    send_command(&api, mpv, &["cycle", "pause"]);
+                }
+                PlayerCommand::SeekAbsolute(secs) => {
+                    let s = format!("{secs:.3}");
+                    send_command(&api, mpv, &["seek", &s, "absolute"]);
+                }
+                PlayerCommand::SeekRelative(secs) => {
+                    let s = format!("{secs:.3}");
+                    send_command(&api, mpv, &["seek", &s, "relative"]);
+                }
+                PlayerCommand::SetVolume(vol) => {
+                    let mut v: c_double = vol;
+                    if let Ok(name) = CString::new("volume") {
+                        unsafe {
+                            (api.set_property)(
+                                mpv,
+                                name.as_ptr(),
+                                MPV_FORMAT_DOUBLE,
+                                (&mut v as *mut c_double).cast(),
+                            );
+                        }
+                    }
+                }
+                PlayerCommand::SetMuted(muted) => set_flag(&api, mpv, "mute", muted),
+                PlayerCommand::Stop => {
+                    send_command(&api, mpv, &["stop"]);
+                }
+                PlayerCommand::Shutdown => {
+                    should_exit = true;
+                }
+            }
+        }
+
+        if should_exit {
+            break;
+        }
+
+        let ev_ptr = unsafe { (api.wait_event)(mpv, 0.25) };
+        if ev_ptr.is_null() {
+            continue;
+        }
+        let ev = unsafe { &*ev_ptr };
+        match ev.event_id {
+            MPV_EVENT_NONE => {}
+            MPV_EVENT_SHUTDOWN => {
+                should_exit = true;
+            }
+            MPV_EVENT_FILE_LOADED => {
+                let title = get_string(&api, mpv, "media-title").unwrap_or_default();
+                let _ = event_tx.send(PlayerEvent::FileLoaded { title });
+            }
+            MPV_EVENT_END_FILE => {
+                let error = if !ev.data.is_null() {
+                    let end = unsafe { &*(ev.data as *const mpv_event_end_file) };
+                    if end.reason == MPV_END_FILE_REASON_ERROR {
+                        Some(api.format_error(end.error))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let _ = event_tx.send(PlayerEvent::Ended { error });
+            }
+            MPV_EVENT_VIDEO_RECONFIG => {
+                if let (Some(w), Some(h)) = (
+                    get_double(&api, mpv, "width"),
+                    get_double(&api, mpv, "height"),
+                ) && w > 0.0
+                    && h > 0.0
+                {
+                    let _ = event_tx.send(PlayerEvent::VideoSize {
+                        width: w as u32,
+                        height: h as u32,
+                    });
+                }
+            }
+            MPV_EVENT_PROPERTY_CHANGE if !ev.data.is_null() => {
+                let prop = unsafe { &*(ev.data as *const mpv_event_property) };
+                match ev.reply_userdata {
+                    OBS_TIME_POS if prop.format == MPV_FORMAT_DOUBLE && !prop.data.is_null() => {
+                        let v = unsafe { *(prop.data as *const c_double) };
+                        let _ = event_tx.send(PlayerEvent::Position(v));
+                    }
+                    OBS_DURATION if prop.format == MPV_FORMAT_DOUBLE && !prop.data.is_null() => {
+                        let v = unsafe { *(prop.data as *const c_double) };
+                        let _ = event_tx.send(PlayerEvent::Duration(v));
+                    }
+                    OBS_PAUSE if prop.format == MPV_FORMAT_FLAG && !prop.data.is_null() => {
+                        let v = unsafe { *(prop.data as *const c_int) != 0 };
+                        let _ = event_tx.send(PlayerEvent::Paused(v));
+                    }
+                    OBS_VOLUME if prop.format == MPV_FORMAT_DOUBLE && !prop.data.is_null() => {
+                        let v = unsafe { *(prop.data as *const c_double) };
+                        let _ = event_tx.send(PlayerEvent::Volume(v));
+                    }
+                    OBS_MUTE if prop.format == MPV_FORMAT_FLAG && !prop.data.is_null() => {
+                        let v = unsafe { *(prop.data as *const c_int) != 0 };
+                        let _ = event_tx.send(PlayerEvent::Muted(v));
+                    }
+                    OBS_HWDEC_CURRENT
+                        if prop.format == MPV_FORMAT_STRING && !prop.data.is_null() =>
+                    {
+                        let c_ptr = unsafe { *(prop.data as *const *const std::ffi::c_char) };
+                        let val = if c_ptr.is_null() {
+                            None
+                        } else {
+                            let s = unsafe { CStr::from_ptr(c_ptr) }
+                                .to_string_lossy()
+                                .into_owned();
+                            if s.is_empty() || s == "no" {
+                                None
+                            } else {
+                                Some(s)
+                            }
+                        };
+                        let _ = event_tx.send(PlayerEvent::HwdecActive(val));
+                    }
+                    OBS_MEDIA_TITLE if prop.format == MPV_FORMAT_STRING && !prop.data.is_null() => {
+                        let c_ptr = unsafe { *(prop.data as *const *const std::ffi::c_char) };
+                        if !c_ptr.is_null() {
+                            let title = unsafe { CStr::from_ptr(c_ptr) }
+                                .to_string_lossy()
+                                .into_owned();
+                            if !title.is_empty() {
+                                let _ = event_tx.send(PlayerEvent::FileLoaded { title });
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn send_command(api: &MpvApi, mpv: *mut mpv_handle, args: &[&str]) {
+    let c_args: Result<Vec<CString>, _> = args.iter().map(|s| CString::new(*s)).collect();
+    let Ok(c_args) = c_args else { return };
+    let mut ptrs: Vec<*const std::ffi::c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
+    ptrs.push(ptr::null());
+    let rc = unsafe { (api.command_async)(mpv, 0, ptrs.as_ptr()) };
+    if rc < 0 {
+        tracing::warn!(error = %api.format_error(rc), ?args, "mpv_command_async failed");
+    }
+}
+
+fn set_flag(api: &MpvApi, mpv: *mut mpv_handle, name: &str, value: bool) {
+    let mut flag: c_int = if value { 1 } else { 0 };
+    if let Ok(c_name) = CString::new(name) {
+        let rc = unsafe {
+            (api.set_property)(
+                mpv,
+                c_name.as_ptr(),
+                MPV_FORMAT_FLAG,
+                (&mut flag as *mut c_int).cast(),
+            )
+        };
+        if rc < 0 {
+            tracing::warn!(property = name, error = %api.format_error(rc), "set_flag failed");
+        }
+    }
+}
+
+fn get_double(api: &MpvApi, mpv: *mut mpv_handle, name: &str) -> Option<f64> {
+    let c_name = CString::new(name).ok()?;
+    let mut val: c_double = 0.0;
+    let rc = unsafe {
+        (api.get_property)(
+            mpv,
+            c_name.as_ptr(),
+            MPV_FORMAT_DOUBLE,
+            (&mut val as *mut c_double).cast(),
+        )
+    };
+    if rc < 0 { None } else { Some(val) }
+}
+
+fn get_string(api: &MpvApi, mpv: *mut mpv_handle, name: &str) -> Option<String> {
+    let c_name = CString::new(name).ok()?;
+    let mut ptr: *mut std::ffi::c_char = ptr::null_mut();
+    let rc = unsafe {
+        (api.get_property)(
+            mpv,
+            c_name.as_ptr(),
+            MPV_FORMAT_STRING,
+            (&mut ptr as *mut *mut std::ffi::c_char).cast(),
+        )
+    };
+    if rc < 0 || ptr.is_null() {
+        return None;
+    }
+    let s = unsafe { CStr::from_ptr(ptr) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe { (api.free)(ptr.cast()) };
+    Some(s)
+}
