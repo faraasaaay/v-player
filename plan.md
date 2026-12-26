@@ -229,7 +229,7 @@ These are goals to measure on a real PC, not promises.
 
 ## 11. Builds, caching and releases
 
-**Local machine:** only `cargo check --workspace --all-targets`. No local `build`, `run`, `test` or release packaging.
+**Local machine:** only check-only commands: `cargo fmt --all --check`, `cargo check --workspace --all-targets`, and `cargo clippy --workspace --all-targets --locked -- -D warnings`. No local `build`, `run`, `test` or release packaging.
 
 - `cargo check` still compiles build scripts and procedural macros, so Windows needs the MSVC Build Tools and Windows SDK, and a `target` folder will appear.
 - It does not link the app, so link errors and test failures show up only in Actions.

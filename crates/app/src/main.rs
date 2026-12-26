@@ -34,9 +34,8 @@ fn main() {
             ..Default::default()
         };
 
-        let source = initial_source.clone();
         open_window(options, cx, move |window, cx| {
-            cx.new(|cx| PlayerView::new(source.clone(), window, cx))
+            cx.new(|cx| PlayerView::new(initial_source, window, cx))
         })
         .detach_and_log_err(cx);
     });
