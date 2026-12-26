@@ -600,7 +600,7 @@ fn run_render_loop(
                 let src_row = &sw_buf[y * stride..y * stride + dst_stride];
                 let dst_row = &mut pixels[y * dst_stride..(y + 1) * dst_stride];
                 dst_row.copy_from_slice(src_row);
-                for px in dst_row.chunks_exact_mut(4) {
+                for px in dst_row.as_chunks_mut::<4>().0 {
                     px[3] = 255;
                 }
             }

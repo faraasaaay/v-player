@@ -224,13 +224,13 @@ impl PlayerView {
                 }
             }
 
-            if let Some(frame) = player.take_latest_frame() {
-                if let Some(next_img) = frame_to_render_image(frame) {
-                    if let Some(prev) = self.current_frame.replace(next_img) {
-                        self.retired_frames.push(prev);
-                    }
-                    dirty = true;
+            if let Some(frame) = player.take_latest_frame()
+                && let Some(next_img) = frame_to_render_image(frame)
+            {
+                if let Some(prev) = self.current_frame.replace(next_img) {
+                    self.retired_frames.push(prev);
                 }
+                dirty = true;
             }
         }
 

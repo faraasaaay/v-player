@@ -23,13 +23,11 @@ pub fn compute_opensubtitles_hash(
     }
 
     let mut hash = file_size;
-    for chunk in head[..CHUNK].chunks_exact(8) {
-        let word = u64::from_le_bytes(chunk.try_into().expect("8-byte chunk"));
-        hash = hash.wrapping_add(word);
+    for chunk in head[..CHUNK].as_chunks::<8>().0 {
+        hash = hash.wrapping_add(u64::from_le_bytes(*chunk));
     }
-    for chunk in tail[tail.len() - CHUNK..].chunks_exact(8) {
-        let word = u64::from_le_bytes(chunk.try_into().expect("8-byte chunk"));
-        hash = hash.wrapping_add(word);
+    for chunk in tail[tail.len() - CHUNK..].as_chunks::<8>().0 {
+        hash = hash.wrapping_add(u64::from_le_bytes(*chunk));
     }
 
     Ok(format!("{hash:016x}"))

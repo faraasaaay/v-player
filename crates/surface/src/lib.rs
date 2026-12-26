@@ -253,7 +253,11 @@ mod d3d11 {
                         std::slice::from_raw_parts(src_base.add(y * src_pitch), dst_stride);
                     let dst_row = &mut pixels[y * dst_stride..(y + 1) * dst_stride];
                     // Convert BGRA8 -> RGBA8 with opaque alpha.
-                    for (src_px, dst_px) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4))
+                    for (src_px, dst_px) in src_row
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
                     {
                         dst_px[0] = src_px[2];
                         dst_px[1] = src_px[1];
