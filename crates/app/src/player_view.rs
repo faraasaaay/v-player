@@ -36,11 +36,16 @@ actions!(
         SeekForwardLarge,
         VolumeUp,
         VolumeDown,
+        SpeedDown,
+        SpeedUp,
         ToggleMute,
         ToggleFullscreen,
         ExitFullscreen,
         OpenFile,
         FocusUrl,
+        ToggleAudioPanel,
+        ToggleSubtitlesPanel,
+        ToggleInfoPanel,
     ]
 );
 
@@ -54,11 +59,17 @@ pub fn bind_shortcuts(cx: &mut App) {
         KeyBinding::new("shift-right", SeekForwardLarge, Some("PlayerView")),
         KeyBinding::new("up", VolumeUp, Some("PlayerView")),
         KeyBinding::new("down", VolumeDown, Some("PlayerView")),
+        KeyBinding::new("[", SpeedDown, Some("PlayerView")),
+        KeyBinding::new("]", SpeedUp, Some("PlayerView")),
         KeyBinding::new("m", ToggleMute, Some("PlayerView")),
         KeyBinding::new("f", ToggleFullscreen, Some("PlayerView")),
         KeyBinding::new("escape", ExitFullscreen, Some("PlayerView")),
         KeyBinding::new("ctrl-o", OpenFile, Some("PlayerView")),
         KeyBinding::new("ctrl-l", FocusUrl, Some("PlayerView")),
+        KeyBinding::new("a", ToggleAudioPanel, Some("PlayerView")),
+        KeyBinding::new("s", ToggleSubtitlesPanel, Some("PlayerView")),
+        KeyBinding::new("c", ToggleSubtitlesPanel, Some("PlayerView")),
+        KeyBinding::new("i", ToggleInfoPanel, Some("PlayerView")),
     ]);
 }
 
@@ -66,6 +77,7 @@ pub fn bind_shortcuts(cx: &mut App) {
 enum SidePanel {
     Audio,
     Subtitles,
+    Info,
 }
 
 const SPEED_PRESETS: [f64; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
@@ -90,6 +102,7 @@ pub struct PlayerView {
     sub_delay_secs: f64,
     tracks: Vec<TrackInfo>,
     active_panel: Option<SidePanel>,
+    hud_message: Option<(String, Instant)>,
     video_size: Option<(u32, u32)>,
 
     current_frame: Option<Arc<RenderImage>>,
@@ -213,6 +226,7 @@ impl PlayerView {
             sub_delay_secs: 0.0,
             tracks: Vec::new(),
             active_panel: None,
+            hud_message: None,
             video_size: None,
             current_frame: None,
             retired_frames: Vec::new(),
@@ -310,6 +324,13 @@ impl PlayerView {
                 }
                 dirty = true;
             }
+        }
+
+        if let Some((_, shown_at)) = &self.hud_message
+            && shown_at.elapsed() >= Duration::from_millis(1200)
+        {
+            self.hud_message = None;
+            dirty = true;
         }
 
         let should_show = !self.has_media
@@ -456,15 +477,102 @@ impl PlayerView {
         cx.notify();
     }
 
+    fn show_hud(&mut self, message: impl Into<String>) {
+        self.hud_message = Some((message.into(), Instant::now()));
+    }
+
     fn toggle_panel(&mut self, panel: SidePanel, cx: &mut Context<Self>) {
-        self.active_panel = if self.active_panel == Some(panel) {
-            None
+        if self.active_panel == Some(panel) {
+            self.active_panel = None;
         } else {
-            Some(panel)
-        };
+            self.active_panel = Some(panel);
+            if let Some(player) = &self.player {
+                let _ = player.refresh_tracks();
+            }
+        }
         self.last_pointer_move = Instant::now();
         self.controls_visible = true;
         cx.notify();
+    }
+
+    fn return_to_start(&mut self, cx: &mut Context<Self>) {
+        if let Some(player) = &self.player {
+            let _ = player.stop();
+        }
+        self.has_media = false;
+        self.paused = false;
+        self.eof_reached = false;
+        self.title = None;
+        self.tracks.clear();
+        self.active_panel = None;
+        self.position_secs = 0.0;
+        self.duration_secs = 0.0;
+        if let Some(prev) = self.current_frame.take() {
+            self.retired_frames.push(prev);
+        }
+        self.controls_visible = true;
+        cx.notify();
+    }
+
+    fn step_speed(&mut self, direction: i32, cx: &mut Context<Self>) {
+        if !self.has_media {
+            return;
+        }
+        let idx = SPEED_PRESETS
+            .iter()
+            .position(|p| (*p - self.speed).abs() < 0.01)
+            .unwrap_or(2) as i32;
+        let next_idx = (idx + direction).clamp(0, SPEED_PRESETS.len() as i32 - 1) as usize;
+        let next = SPEED_PRESETS[next_idx];
+        self.speed = next;
+        if let Some(player) = &self.player {
+            let _ = player.set_speed(next);
+        }
+        self.show_hud(format!("Speed {}", format_speed(next)));
+        self.last_pointer_move = Instant::now();
+        self.controls_visible = true;
+        cx.notify();
+    }
+
+    fn on_speed_down(&mut self, _: &SpeedDown, _: &mut Window, cx: &mut Context<Self>) {
+        self.step_speed(-1, cx);
+    }
+
+    fn on_speed_up(&mut self, _: &SpeedUp, _: &mut Window, cx: &mut Context<Self>) {
+        self.step_speed(1, cx);
+    }
+
+    fn on_toggle_audio_panel(
+        &mut self,
+        _: &ToggleAudioPanel,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_media {
+            self.toggle_panel(SidePanel::Audio, cx);
+        }
+    }
+
+    fn on_toggle_subtitles_panel(
+        &mut self,
+        _: &ToggleSubtitlesPanel,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_media {
+            self.toggle_panel(SidePanel::Subtitles, cx);
+        }
+    }
+
+    fn on_toggle_info_panel(
+        &mut self,
+        _: &ToggleInfoPanel,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_media {
+            self.toggle_panel(SidePanel::Info, cx);
+        }
     }
 
     fn prompt_open_subtitle(&mut self, cx: &mut Context<Self>) {
@@ -643,6 +751,8 @@ impl PlayerView {
     fn render_side_panel(&mut self, panel: SidePanel, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = PlayerPalette::default();
         let is_audio = panel == SidePanel::Audio;
+        let is_subs = panel == SidePanel::Subtitles;
+        let is_info = panel == SidePanel::Info;
         let audio_tracks: Vec<TrackInfo> = self
             .tracks
             .iter()
@@ -655,17 +765,34 @@ impl PlayerView {
             .filter(|t| t.kind == TrackKind::Subtitle)
             .cloned()
             .collect();
+        let audio_count = audio_tracks.len();
+        let sub_count = sub_tracks.len();
         let any_sub_selected = sub_tracks.iter().any(|t| t.selected);
         let speed = self.speed;
-        let delay = if is_audio {
-            self.audio_delay_secs
-        } else {
-            self.sub_delay_secs
+        let audio_delay = self.audio_delay_secs;
+        let sub_delay = self.sub_delay_secs;
+        let resolution = match self.video_size {
+            Some((w, h)) => format!("{w}×{h}"),
+            None => "Unknown".to_string(),
         };
+        let backend_name = match self.backend {
+            Some(SurfaceBackend::D3d11) => "Direct3D 11",
+            Some(SurfaceBackend::Software) => "Software (CPU)",
+            None => "Not loaded",
+        };
+        let hwdec_name = self
+            .hwdec_active
+            .clone()
+            .unwrap_or_else(|| "Software".to_string());
+        let mpv_ver = match self.api_version {
+            Some((maj, min)) => format!("{maj}.{min}"),
+            None => "—".to_string(),
+        };
+        let app_ver = format!("v{}", env!("CARGO_PKG_VERSION"));
 
         v_flex()
             .id("side-panel")
-            .w(px(300.))
+            .w(px(308.))
             .h_full()
             .flex_shrink_0()
             .bg(palette.panel)
@@ -693,16 +820,32 @@ impl PlayerView {
                                 palette,
                                 cx.listener(|this, _, _, cx| {
                                     this.active_panel = Some(SidePanel::Audio);
+                                    if let Some(player) = &this.player {
+                                        let _ = player.refresh_tracks();
+                                    }
                                     cx.notify();
                                 }),
                             ))
                             .child(panel_tab(
                                 "tab-subtitles",
                                 "Subtitles",
-                                !is_audio,
+                                is_subs,
                                 palette,
                                 cx.listener(|this, _, _, cx| {
                                     this.active_panel = Some(SidePanel::Subtitles);
+                                    if let Some(player) = &this.player {
+                                        let _ = player.refresh_tracks();
+                                    }
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(panel_tab(
+                                "tab-info",
+                                "Info",
+                                is_info,
+                                palette,
+                                cx.listener(|this, _, _, cx| {
+                                    this.active_panel = Some(SidePanel::Info);
                                     cx.notify();
                                 }),
                             )),
@@ -730,9 +873,10 @@ impl PlayerView {
             )
             .child(
                 v_flex()
+                    .id("side-panel-scroll")
                     .flex_1()
                     .min_h_0()
-                    .overflow_hidden()
+                    .overflow_y_scroll()
                     .p_3()
                     .gap_4()
                     .when(is_audio, |el| {
@@ -769,6 +913,10 @@ impl PlayerView {
                                                 if let Some(player) = &this.player {
                                                     let _ = player.set_speed(preset);
                                                 }
+                                                this.show_hud(format!(
+                                                    "Speed {}",
+                                                    format_speed(preset)
+                                                ));
                                                 cx.notify();
                                             }))
                                             .child(format_speed(preset))
@@ -778,7 +926,30 @@ impl PlayerView {
                         .child(
                             v_flex()
                                 .gap_1p5()
-                                .child(section_label("Audio tracks", palette))
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(section_label("Audio tracks", palette))
+                                        .child(
+                                            div()
+                                                .id("refresh-audio-tracks")
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded(px(4.))
+                                                .cursor_pointer()
+                                                .text_size(px(11.))
+                                                .text_color(palette.secondary_text)
+                                                .hover(|s| s.bg(palette.raised).text_color(palette.text))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if let Some(player) = &this.player {
+                                                        let _ = player.refresh_tracks();
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                                .child("Refresh"),
+                                        ),
+                                )
                                 .when(audio_tracks.is_empty(), |list| {
                                     list.child(
                                         div()
@@ -786,7 +957,7 @@ impl PlayerView {
                                             .text_color(palette.secondary_text)
                                             .px_2()
                                             .py_1()
-                                            .child("No audio tracks detected."),
+                                            .child("No audio tracks detected yet. Try Refresh once playback starts."),
                                     )
                                 })
                                 .children(audio_tracks.into_iter().map(|track| {
@@ -794,6 +965,7 @@ impl PlayerView {
                                     let label = format_track_label(&track, "Audio");
                                     let detail = format_track_detail(&track);
                                     let selected = track.selected;
+                                    let hud_label = label.clone();
                                     track_row(
                                         ElementId::Name(SharedString::from(format!("aid-{id}"))),
                                         label,
@@ -804,6 +976,7 @@ impl PlayerView {
                                             if let Some(player) = &this.player {
                                                 let _ = player.set_audio_track(Some(id));
                                             }
+                                            this.show_hud(format!("Audio: {hud_label}"));
                                             cx.notify();
                                         }),
                                     )
@@ -811,7 +984,7 @@ impl PlayerView {
                         )
                         .child(delay_controls(
                             "Audio delay",
-                            delay,
+                            audio_delay,
                             palette,
                             cx.listener(|this, _, _, cx| {
                                 let next = ((this.audio_delay_secs - 0.1) * 100.0).round() / 100.0;
@@ -838,11 +1011,34 @@ impl PlayerView {
                             }),
                         ))
                     })
-                    .when(!is_audio, |el| {
+                    .when(is_subs, |el| {
                         el.child(
                             v_flex()
                                 .gap_1p5()
-                                .child(section_label("Subtitle tracks", palette))
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(section_label("Subtitle tracks", palette))
+                                        .child(
+                                            div()
+                                                .id("refresh-sub-tracks")
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded(px(4.))
+                                                .cursor_pointer()
+                                                .text_size(px(11.))
+                                                .text_color(palette.secondary_text)
+                                                .hover(|s| s.bg(palette.raised).text_color(palette.text))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if let Some(player) = &this.player {
+                                                        let _ = player.refresh_tracks();
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                                .child("Refresh"),
+                                        ),
+                                )
                                 .child(track_row(
                                     ElementId::Name("sid-off".into()),
                                     "Off".to_string(),
@@ -853,14 +1049,26 @@ impl PlayerView {
                                         if let Some(player) = &this.player {
                                             let _ = player.set_subtitle_track(None);
                                         }
+                                        this.show_hud("Subtitles: Off");
                                         cx.notify();
                                     }),
                                 ))
+                                .when(sub_tracks.is_empty(), |list| {
+                                    list.child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(palette.secondary_text)
+                                            .px_2()
+                                            .py_1()
+                                            .child("No embedded subtitles detected. Load a .srt, .ass, or .vtt file below."),
+                                    )
+                                })
                                 .children(sub_tracks.into_iter().map(|track| {
                                     let id = track.id;
                                     let label = format_track_label(&track, "Subtitle");
                                     let detail = format_track_detail(&track);
                                     let selected = track.selected;
+                                    let hud_label = label.clone();
                                     track_row(
                                         ElementId::Name(SharedString::from(format!("sid-{id}"))),
                                         label,
@@ -871,6 +1079,7 @@ impl PlayerView {
                                             if let Some(player) = &this.player {
                                                 let _ = player.set_subtitle_track(Some(id));
                                             }
+                                            this.show_hud(format!("Subtitles: {hud_label}"));
                                             cx.notify();
                                         }),
                                     )
@@ -890,7 +1099,7 @@ impl PlayerView {
                         )
                         .child(delay_controls(
                             "Subtitle delay",
-                            delay,
+                            sub_delay,
                             palette,
                             cx.listener(|this, _, _, cx| {
                                 let next = ((this.sub_delay_secs - 0.1) * 100.0).round() / 100.0;
@@ -916,6 +1125,28 @@ impl PlayerView {
                                 cx.notify();
                             }),
                         ))
+                    })
+                    .when(is_info, |el| {
+                        el.child(
+                            v_flex()
+                                .gap_2()
+                                .child(section_label("Stream & engine", palette))
+                                .child(info_row("Resolution", resolution, palette))
+                                .child(info_row("Renderer", backend_name.to_string(), palette))
+                                .child(info_row("Decoder", hwdec_name, palette))
+                                .child(info_row(
+                                    "Audio tracks",
+                                    audio_count.to_string(),
+                                    palette,
+                                ))
+                                .child(info_row(
+                                    "Subtitle tracks",
+                                    sub_count.to_string(),
+                                    palette,
+                                ))
+                                .child(info_row("libmpv API", mpv_ver, palette))
+                                .child(info_row("v-player", app_ver, palette)),
+                        )
                     }),
             )
     }
@@ -1222,16 +1453,6 @@ impl PlayerView {
         } else {
             LucideIcon::Maximize2
         };
-        let backend_label = match (&self.backend, &self.hwdec_active) {
-            (Some(SurfaceBackend::D3d11), Some(hw)) => format!("D3D11 · {hw}"),
-            (Some(SurfaceBackend::D3d11), None) => "D3D11".to_string(),
-            (Some(SurfaceBackend::Software), _) => "SW".to_string(),
-            (None, _) => "No engine".to_string(),
-        };
-        let meta_text = match self.video_size {
-            Some((w, h)) => format!("{w}×{h} · {backend_label}"),
-            None => backend_label,
-        };
         let hover_preview = if self.seek_hovered && self.duration_secs > 0.0 {
             self.seek_hover_ratio
                 .map(|r| (r, format_time(f64::from(r) * self.duration_secs)))
@@ -1243,6 +1464,7 @@ impl PlayerView {
         // Floating rounded capsule inspired by IINA / mpv OSC, keeping the picture unobstructed.
         div().w_full().flex().justify_center().px_6().pb_5().child(
             v_flex()
+                .id("controls-capsule")
                 .w_full()
                 .max_w(px(960.))
                 .px_4()
@@ -1252,6 +1474,9 @@ impl PlayerView {
                 .bg(palette.panel.opacity(0.92))
                 .border_1()
                 .border_color(palette.panel_border)
+                // Block pointer hits from leaking through the overlay capsule
+                // to the sibling `video-stage` painted behind it.
+                .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                     cx.stop_propagation();
                 })
@@ -1474,73 +1699,57 @@ impl PlayerView {
                                 .gap_1p5()
                                 .child(
                                     div()
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded(px(5.))
-                                        .bg(palette.raised.opacity(0.7))
-                                        .text_size(px(11.))
-                                        .text_color(palette.secondary_text)
-                                        .child(meta_text),
-                                )
-                                .child(
-                                    div()
                                         .id("speed-cycle-btn")
-                                        .h(px(28.))
+                                        .h(px(30.))
                                         .px_2()
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .rounded(px(6.))
+                                        .rounded(px(7.))
                                         .cursor_pointer()
                                         .text_size(px(12.))
                                         .text_color(palette.text.opacity(0.9))
                                         .hover(|s| s.bg(palette.raised))
                                         .tooltip(|window, cx| {
-                                            Tooltip::new("Playback speed").build(window, cx)
+                                            Tooltip::new("Playback speed ([ / ])").build(window, cx)
                                         })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             cx.stop_propagation();
-                                            let idx = SPEED_PRESETS
-                                                .iter()
-                                                .position(|p| (*p - this.speed).abs() < 0.01)
-                                                .unwrap_or(2);
-                                            let next =
-                                                SPEED_PRESETS[(idx + 1) % SPEED_PRESETS.len()];
-                                            this.speed = next;
-                                            if let Some(player) = &this.player {
-                                                let _ = player.set_speed(next);
-                                            }
-                                            cx.notify();
+                                            this.step_speed(1, cx);
                                         }))
                                         .child(format_speed(self.speed)),
                                 )
-                                .child(self.icon_button(
+                                .child(pill_button(
                                     "audio-panel-btn",
                                     LucideIcon::Languages,
-                                    "Audio & Speed",
+                                    "Audio",
+                                    "Audio & Speed (A)",
                                     self.active_panel == Some(SidePanel::Audio),
-                                    |this, _, cx| {
+                                    palette,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
                                         this.toggle_panel(SidePanel::Audio, cx);
-                                    },
-                                    cx,
+                                    }),
                                 ))
-                                .child(self.icon_button(
+                                .child(pill_button(
                                     "subtitles-panel-btn",
                                     LucideIcon::Captions,
-                                    "Subtitles",
+                                    "Subs",
+                                    "Subtitles (S / C)",
                                     self.active_panel == Some(SidePanel::Subtitles),
-                                    |this, _, cx| {
+                                    palette,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
                                         this.toggle_panel(SidePanel::Subtitles, cx);
-                                    },
-                                    cx,
+                                    }),
                                 ))
                                 .child(self.icon_button(
-                                    "open-file-bar",
-                                    LucideIcon::FolderOpen,
-                                    "Open file (Ctrl+O)",
-                                    false,
+                                    "info-panel-btn",
+                                    LucideIcon::Info,
+                                    "Stream info (I)",
+                                    self.active_panel == Some(SidePanel::Info),
                                     |this, _, cx| {
-                                        this.prompt_open_file(cx);
+                                        this.toggle_panel(SidePanel::Info, cx);
                                     },
                                     cx,
                                 ))
@@ -1591,11 +1800,16 @@ impl Render for PlayerView {
             .on_action(cx.listener(Self::on_seek_forward_large))
             .on_action(cx.listener(Self::on_volume_up))
             .on_action(cx.listener(Self::on_volume_down))
+            .on_action(cx.listener(Self::on_speed_down))
+            .on_action(cx.listener(Self::on_speed_up))
             .on_action(cx.listener(Self::on_toggle_mute))
             .on_action(cx.listener(Self::on_toggle_fullscreen))
             .on_action(cx.listener(Self::on_exit_fullscreen))
             .on_action(cx.listener(Self::on_open_file))
             .on_action(cx.listener(Self::on_focus_url))
+            .on_action(cx.listener(Self::on_toggle_audio_panel))
+            .on_action(cx.listener(Self::on_toggle_subtitles_panel))
+            .on_action(cx.listener(Self::on_toggle_info_panel))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 if let Some(first) = paths.paths().first() {
                     this.open_source(first.to_string_lossy().into_owned(), cx);
@@ -1632,6 +1846,31 @@ impl Render for PlayerView {
                                     .gap_2()
                                     .items_center()
                                     .min_w_0()
+                                    .when(self.has_media, |row| {
+                                        row.child(
+                                            div()
+                                                .id("back-to-start")
+                                                .size(px(24.))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded(px(5.))
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(palette.raised))
+                                                .tooltip(|window, cx| {
+                                                    Tooltip::new("Back to library")
+                                                        .build(window, cx)
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.return_to_start(cx);
+                                                }))
+                                                .child(
+                                                    Icon::new(LucideIcon::ArrowLeft)
+                                                        .size(px(14.))
+                                                        .text_color(palette.text),
+                                                ),
+                                        )
+                                    })
                                     .child(
                                         Icon::new(LucideIcon::Film)
                                             .size(px(14.))
@@ -1645,7 +1884,39 @@ impl Render for PlayerView {
                                             .child(title),
                                     ),
                             )
-                            .when_some(update_pill, |bar, pill| bar.child(pill)),
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .when(self.has_media, |row| {
+                                        row.child(
+                                            div()
+                                                .id("open-file-titlebar")
+                                                .h(px(22.))
+                                                .px_2()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .rounded(px(5.))
+                                                .cursor_pointer()
+                                                .text_size(px(11.))
+                                                .text_color(palette.secondary_text)
+                                                .hover(|s| {
+                                                    s.bg(palette.raised).text_color(palette.text)
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.prompt_open_file(cx);
+                                                }))
+                                                .child(
+                                                    Icon::new(LucideIcon::FolderOpen)
+                                                        .size(px(12.))
+                                                        .text_color(palette.secondary_text),
+                                                )
+                                                .child("Open"),
+                                        )
+                                    })
+                                    .when_some(update_pill, |bar, pill| bar.child(pill)),
+                            ),
                     ),
                 )
             })
@@ -1777,6 +2048,33 @@ impl Render for PlayerView {
                                     )
                                     .into_any_element()
                             })
+                            .when_some(
+                                self.hud_message.as_ref().map(|(m, _)| m.clone()),
+                                |el, msg| {
+                                    el.child(
+                                        div()
+                                            .absolute()
+                                            .top_4()
+                                            .left_0()
+                                            .right_0()
+                                            .flex()
+                                            .justify_center()
+                                            .child(
+                                                div()
+                                                    .px_3()
+                                                    .py_1p5()
+                                                    .rounded(px(8.))
+                                                    .bg(palette.panel.opacity(0.9))
+                                                    .border_1()
+                                                    .border_color(palette.panel_border)
+                                                    .text_size(px(12.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(palette.text)
+                                                    .child(msg),
+                                            ),
+                                    )
+                                },
+                            )
                             .when(self.has_media && self.controls_visible, |el| {
                                 el.child(
                                     div()
@@ -1794,6 +2092,59 @@ impl Render for PlayerView {
                     ),
             )
     }
+}
+
+fn pill_button(
+    id: &'static str,
+    icon: LucideIcon,
+    label: &'static str,
+    tooltip_text: &'static str,
+    active: bool,
+    palette: PlayerPalette,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let fg = if active {
+        palette.downloaded
+    } else {
+        palette.text.opacity(0.92)
+    };
+    h_flex()
+        .id(id)
+        .h(px(30.))
+        .px_2()
+        .gap_1p5()
+        .items_center()
+        .rounded(px(7.))
+        .cursor_pointer()
+        .flex_shrink_0()
+        .when(active, |s| s.bg(palette.downloaded.opacity(0.22)))
+        .hover(|s| s.bg(palette.raised))
+        .tooltip(move |window, cx| Tooltip::new(tooltip_text).build(window, cx))
+        .on_click(on_click)
+        .child(Icon::new(icon).size(px(15.)).text_color(fg))
+        .child(div().text_size(px(12.)).text_color(fg).child(label))
+}
+
+fn info_row(label: &'static str, value: String, palette: PlayerPalette) -> impl IntoElement {
+    h_flex()
+        .w_full()
+        .py_1()
+        .items_center()
+        .justify_between()
+        .border_b_1()
+        .border_color(palette.panel_border.opacity(0.5))
+        .child(
+            div()
+                .text_size(px(12.))
+                .text_color(palette.secondary_text)
+                .child(label),
+        )
+        .child(
+            div()
+                .text_size(px(12.))
+                .text_color(palette.text)
+                .child(value),
+        )
 }
 
 fn panel_tab(

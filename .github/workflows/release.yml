@@ -43,22 +43,34 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $runId = gh run list `
-            --workflow ci.yml `
-            --commit $env:GITHUB_SHA `
-            --status success `
-            --limit 1 `
-            --json databaseId `
-            --jq '.[0].databaseId // ""'
-          if ($runId) {
-            Write-Host "Found passing ci.yml run $runId for $env:GITHUB_SHA; downloading artifact..."
-            New-Item -ItemType Directory -Force -Path dist | Out-Null
-            gh run download $runId --name v-player-windows-x64 --dir dist
-            if ((Test-Path 'dist\v-player.exe') -and (Test-Path 'dist\libmpv-2.dll')) {
-              "reused=true" >> $env:GITHUB_OUTPUT
-              Write-Host "Reused CI artifact successfully (skipping duplicate Rust build)."
-              exit 0
+          # Wait briefly if ci.yml for this exact commit is still running so we only build once.
+          for ($i = 0; $i -lt 30; $i++) {
+            $runJson = gh run list `
+              --workflow ci.yml `
+              --commit $env:GITHUB_SHA `
+              --limit 1 `
+              --json databaseId,status,conclusion
+            $runs = $runJson | ConvertFrom-Json
+            if (-not $runs -or $runs.Count -eq 0) {
+              break
             }
+            $run = $runs[0]
+            if ($run.status -eq 'completed') {
+              if ($run.conclusion -eq 'success') {
+                Write-Host "Found passing ci.yml run $($run.databaseId); downloading artifact..."
+                New-Item -ItemType Directory -Force -Path dist | Out-Null
+                gh run download $run.databaseId --name v-player-windows-x64 --dir dist
+                if ((Test-Path 'dist\v-player.exe') -and (Test-Path 'dist\libmpv-2.dll')) {
+                  "reused=true" >> $env:GITHUB_OUTPUT
+                  Write-Host "Reused CI artifact successfully (skipping duplicate Rust build)."
+                  exit 0
+                }
+              }
+              Write-Host "ci.yml run $($run.databaseId) finished with conclusion '$($run.conclusion)'; will build from source."
+              break
+            }
+            Write-Host "Waiting for ci.yml run $($run.databaseId) ($($run.status))..."
+            Start-Sleep -Seconds 15
           }
           "reused=false" >> $env:GITHUB_OUTPUT
           Write-Host "No reusable CI artifact found; will build from source."

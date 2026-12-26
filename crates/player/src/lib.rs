@@ -11,11 +11,12 @@ use thiserror::Error;
 use v_player_surface::{CpuFrame, D3d11Surface, SurfaceBackend};
 
 use ffi::{
-    MPV_END_FILE_REASON_ERROR, MPV_EVENT_END_FILE, MPV_EVENT_FILE_LOADED, MPV_EVENT_NONE,
-    MPV_EVENT_PROPERTY_CHANGE, MPV_EVENT_SHUTDOWN, MPV_EVENT_VIDEO_RECONFIG, MPV_FORMAT_DOUBLE,
-    MPV_FORMAT_FLAG, MPV_FORMAT_INT64, MPV_FORMAT_NONE, MPV_FORMAT_STRING,
-    MPV_RENDER_API_TYPE_D3D11, MPV_RENDER_API_TYPE_SW, MPV_RENDER_PARAM_ADVANCED_CONTROL,
-    MPV_RENDER_PARAM_API_TYPE, MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, MPV_RENDER_PARAM_D3D11_FBO,
+    MPV_END_FILE_REASON_ERROR, MPV_EVENT_AUDIO_RECONFIG, MPV_EVENT_END_FILE, MPV_EVENT_FILE_LOADED,
+    MPV_EVENT_NONE, MPV_EVENT_PLAYBACK_RESTART, MPV_EVENT_PROPERTY_CHANGE, MPV_EVENT_SHUTDOWN,
+    MPV_EVENT_VIDEO_RECONFIG, MPV_FORMAT_DOUBLE, MPV_FORMAT_FLAG, MPV_FORMAT_INT64,
+    MPV_FORMAT_NONE, MPV_FORMAT_STRING, MPV_RENDER_API_TYPE_D3D11, MPV_RENDER_API_TYPE_SW,
+    MPV_RENDER_PARAM_ADVANCED_CONTROL, MPV_RENDER_PARAM_API_TYPE,
+    MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, MPV_RENDER_PARAM_D3D11_FBO,
     MPV_RENDER_PARAM_D3D11_INIT_PARAMS, MPV_RENDER_PARAM_INVALID, MPV_RENDER_PARAM_RENDERER,
     MPV_RENDER_PARAM_SW_FORMAT, MPV_RENDER_PARAM_SW_POINTER, MPV_RENDER_PARAM_SW_SIZE,
     MPV_RENDER_PARAM_SW_STRIDE, MPV_RENDER_RENDERER_GPU_NEXT, MPV_RENDER_UPDATE_FRAME,
@@ -104,6 +105,7 @@ enum PlayerCommand {
     LoadSubtitleFile(String),
     SetAudioDelay(f64),
     SetSubtitleDelay(f64),
+    RefreshTracks,
     Stop,
     Shutdown,
 }
@@ -123,6 +125,7 @@ pub trait Player: Send {
     fn load_subtitle_file(&self, path: impl Into<String>) -> Result<(), PlayerError>;
     fn set_audio_delay(&self, seconds: f64) -> Result<(), PlayerError>;
     fn set_subtitle_delay(&self, seconds: f64) -> Result<(), PlayerError>;
+    fn refresh_tracks(&self) -> Result<(), PlayerError>;
     fn stop(&self) -> Result<(), PlayerError>;
     fn resize_surface(&self, width: u32, height: u32);
     fn poll_events(&self) -> Vec<PlayerEvent>;
@@ -259,13 +262,7 @@ impl MpvPlayer {
         observe(&api, mpv, OBS_SPEED, "speed", MPV_FORMAT_DOUBLE);
         observe(&api, mpv, OBS_AUDIO_DELAY, "audio-delay", MPV_FORMAT_DOUBLE);
         observe(&api, mpv, OBS_SUB_DELAY, "sub-delay", MPV_FORMAT_DOUBLE);
-        observe(
-            &api,
-            mpv,
-            OBS_TRACK_LIST,
-            "track-list/count",
-            MPV_FORMAT_NONE,
-        );
+        observe(&api, mpv, OBS_TRACK_LIST, "track-list", MPV_FORMAT_NONE);
         observe(&api, mpv, OBS_AID, "aid", MPV_FORMAT_NONE);
         observe(&api, mpv, OBS_SID, "sid", MPV_FORMAT_NONE);
         observe(&api, mpv, OBS_EOF_REACHED, "eof-reached", MPV_FORMAT_FLAG);
@@ -410,6 +407,10 @@ impl Player for MpvPlayer {
 
     fn set_subtitle_delay(&self, seconds: f64) -> Result<(), PlayerError> {
         self.send(PlayerCommand::SetSubtitleDelay(seconds))
+    }
+
+    fn refresh_tracks(&self) -> Result<(), PlayerError> {
+        self.send(PlayerCommand::RefreshTracks)
     }
 
     fn stop(&self) -> Result<(), PlayerError> {
@@ -751,6 +752,9 @@ fn run_event_loop(
                 }
                 PlayerCommand::SetAudioDelay(secs) => set_double(&api, mpv, "audio-delay", secs),
                 PlayerCommand::SetSubtitleDelay(secs) => set_double(&api, mpv, "sub-delay", secs),
+                PlayerCommand::RefreshTracks => {
+                    let _ = event_tx.send(PlayerEvent::TracksChanged(read_tracks(&api, mpv)));
+                }
                 PlayerCommand::Stop => {
                     send_command(&api, mpv, &["stop"]);
                 }
@@ -804,6 +808,10 @@ fn run_event_loop(
                         height: h as u32,
                     });
                 }
+                let _ = event_tx.send(PlayerEvent::TracksChanged(read_tracks(&api, mpv)));
+            }
+            MPV_EVENT_AUDIO_RECONFIG | MPV_EVENT_PLAYBACK_RESTART => {
+                let _ = event_tx.send(PlayerEvent::TracksChanged(read_tracks(&api, mpv)));
             }
             MPV_EVENT_PROPERTY_CHANGE if !ev.data.is_null() => {
                 let prop = unsafe { &*(ev.data as *const mpv_event_property) };
