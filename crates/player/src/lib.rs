@@ -105,6 +105,8 @@ enum PlayerCommand {
     LoadSubtitleFile(String),
     SetAudioDelay(f64),
     SetSubtitleDelay(f64),
+    SetHwdec(bool),
+    SetAutoLoadSubtitles(bool),
     RefreshTracks,
     Stop,
     Shutdown,
@@ -125,6 +127,8 @@ pub trait Player: Send {
     fn load_subtitle_file(&self, path: impl Into<String>) -> Result<(), PlayerError>;
     fn set_audio_delay(&self, seconds: f64) -> Result<(), PlayerError>;
     fn set_subtitle_delay(&self, seconds: f64) -> Result<(), PlayerError>;
+    fn set_hwdec(&self, enabled: bool) -> Result<(), PlayerError>;
+    fn set_auto_load_subtitles(&self, enabled: bool) -> Result<(), PlayerError>;
     fn refresh_tracks(&self) -> Result<(), PlayerError>;
     fn stop(&self) -> Result<(), PlayerError>;
     fn resize_surface(&self, width: u32, height: u32);
@@ -211,6 +215,16 @@ impl MpvPlayer {
     /// Attempts to load `libmpv-2.dll`, initialize mpv with hardware-safe
     /// defaults, and prefer the D3D11 render API with software fallback.
     pub fn spawn(initial_width: u32, initial_height: u32) -> Result<Self, PlayerError> {
+        Self::spawn_with_options(initial_width, initial_height, true, true)
+    }
+
+    /// Spawns libmpv with user-configured hardware decoding and subtitle auto-loading.
+    pub fn spawn_with_options(
+        initial_width: u32,
+        initial_height: u32,
+        hwdec_enabled: bool,
+        auto_load_subtitles: bool,
+    ) -> Result<Self, PlayerError> {
         let api = Arc::new(MpvApi::load()?);
         let packed_ver = unsafe { (api.client_api_version)() };
         let api_version = ((packed_ver >> 16) as u16, (packed_ver & 0xffff) as u16);
@@ -227,7 +241,12 @@ impl MpvPlayer {
 
         // Configure options suitable for embedded playback on Windows 11 iGPUs.
         set_opt(&api, mpv, "vo", "libmpv")?;
-        set_opt(&api, mpv, "hwdec", "auto-safe")?;
+        set_opt(
+            &api,
+            mpv,
+            "hwdec",
+            if hwdec_enabled { "auto-safe" } else { "no" },
+        )?;
         set_opt(&api, mpv, "keep-open", "yes")?;
         set_opt(&api, mpv, "osd-level", "0")?;
         set_opt(&api, mpv, "ytdl", "no")?;
@@ -237,7 +256,12 @@ impl MpvPlayer {
         set_opt(&api, mpv, "tone-mapping", "auto")?;
         set_opt(&api, mpv, "hr-seek", "yes")?;
         set_opt(&api, mpv, "volume-max", "150")?;
-        set_opt(&api, mpv, "sub-auto", "fuzzy")?;
+        set_opt(
+            &api,
+            mpv,
+            "sub-auto",
+            if auto_load_subtitles { "fuzzy" } else { "no" },
+        )?;
 
         let init_rc = unsafe { (api.initialize)(mpv) };
         if init_rc < 0 {
@@ -407,6 +431,14 @@ impl Player for MpvPlayer {
 
     fn set_subtitle_delay(&self, seconds: f64) -> Result<(), PlayerError> {
         self.send(PlayerCommand::SetSubtitleDelay(seconds))
+    }
+
+    fn set_hwdec(&self, enabled: bool) -> Result<(), PlayerError> {
+        self.send(PlayerCommand::SetHwdec(enabled))
+    }
+
+    fn set_auto_load_subtitles(&self, enabled: bool) -> Result<(), PlayerError> {
+        self.send(PlayerCommand::SetAutoLoadSubtitles(enabled))
     }
 
     fn refresh_tracks(&self) -> Result<(), PlayerError> {
@@ -752,6 +784,12 @@ fn run_event_loop(
                 }
                 PlayerCommand::SetAudioDelay(secs) => set_double(&api, mpv, "audio-delay", secs),
                 PlayerCommand::SetSubtitleDelay(secs) => set_double(&api, mpv, "sub-delay", secs),
+                PlayerCommand::SetHwdec(enabled) => {
+                    set_string(&api, mpv, "hwdec", if enabled { "auto-safe" } else { "no" });
+                }
+                PlayerCommand::SetAutoLoadSubtitles(enabled) => {
+                    set_string(&api, mpv, "sub-auto", if enabled { "fuzzy" } else { "no" });
+                }
                 PlayerCommand::RefreshTracks => {
                     let _ = event_tx.send(PlayerEvent::TracksChanged(read_tracks(&api, mpv)));
                 }

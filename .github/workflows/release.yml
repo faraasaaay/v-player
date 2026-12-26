@@ -43,7 +43,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # Wait briefly if ci.yml for this exact commit is still running so we only build once.
+          # Reuse a passing ci.yml artifact if this commit was already built on main.
+          # Release commits skip ci.yml so this builds once directly.
           for ($i = 0; $i -lt 30; $i++) {
             $runJson = gh run list `
               --workflow ci.yml `
@@ -95,6 +96,14 @@ jobs:
         if: steps.reuse.outputs.reused != 'true'
         shell: pwsh
         run: ./scripts/fetch-libmpv.ps1
+
+      - name: Format check
+        if: steps.reuse.outputs.reused != 'true'
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        if: steps.reuse.outputs.reused != 'true'
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Test
         if: steps.reuse.outputs.reused != 'true'

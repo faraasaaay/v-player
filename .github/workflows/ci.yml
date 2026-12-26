@@ -10,6 +10,9 @@ permissions:
 
 jobs:
   windows:
+    # Skip duplicate build on release commits pushed with a matching tag;
+    # release.yml runs the full checks, build, cache save, and publish once.
+    if: github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'release:')
     runs-on: windows-2025
     steps:
       # Before public release, pin these actions to full commit SHAs.

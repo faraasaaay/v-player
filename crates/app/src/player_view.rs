@@ -7,12 +7,13 @@ use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Icon, TitleBar, h_flex, v_flex};
+use gpui_kit::component::{Disableable, Icon, Sizable, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    App, AppContext, Bounds, Context, ElementId, Entity, ExternalPaths, FocusHandle, Focusable,
-    FontWeight, ImageSource, InteractiveElement, IntoElement, KeyBinding, MouseButton,
+    App, AppContext, Bounds, ClickEvent, Context, ElementId, Entity, ExternalPaths, FocusHandle,
+    Focusable, FontWeight, ImageSource, InteractiveElement, IntoElement, KeyBinding, MouseButton,
     MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement, PathPromptOptions, Pixels, Render,
     RenderImage, ScrollDelta, ScrollEvent, SharedString, StatefulInteractiveElement, Styled,
     StyledImage, Subscription, Task, Window, actions, canvas, div, img, px, relative,
@@ -20,7 +21,7 @@ use gpui_kit::{
 use image::{Frame, RgbaImage};
 use smallvec::SmallVec;
 use v_player_core::{MpvPlayer, Player, PlayerEvent, TrackInfo, TrackKind};
-use v_player_store::RecentItem;
+use v_player_store::{AppSettings, RecentItem, Store, is_stream_url, now_unix_secs};
 use v_player_surface::{CpuFrame, SurfaceBackend};
 
 use crate::theme::PlayerPalette;
@@ -38,18 +39,20 @@ actions!(
         VolumeDown,
         SpeedDown,
         SpeedUp,
+        SpeedReset,
         ToggleMute,
         ToggleFullscreen,
-        ExitFullscreen,
+        HandleEscape,
         OpenFile,
         FocusUrl,
-        ToggleAudioPanel,
-        ToggleSubtitlesPanel,
-        ToggleInfoPanel,
+        OpenSettings,
+        ToggleAudioMenu,
+        ToggleSubtitlesMenu,
+        ToggleInfoMenu,
     ]
 );
 
-/// Registers keyboard shortcuts for playback and window control.
+/// Registers keyboard shortcuts for playback, menus, and window control.
 pub fn bind_shortcuts(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("space", TogglePause, Some("PlayerView")),
@@ -61,36 +64,70 @@ pub fn bind_shortcuts(cx: &mut App) {
         KeyBinding::new("down", VolumeDown, Some("PlayerView")),
         KeyBinding::new("[", SpeedDown, Some("PlayerView")),
         KeyBinding::new("]", SpeedUp, Some("PlayerView")),
+        KeyBinding::new("backspace", SpeedReset, Some("PlayerView")),
+        KeyBinding::new("1", SpeedReset, Some("PlayerView")),
         KeyBinding::new("m", ToggleMute, Some("PlayerView")),
         KeyBinding::new("f", ToggleFullscreen, Some("PlayerView")),
-        KeyBinding::new("escape", ExitFullscreen, Some("PlayerView")),
+        KeyBinding::new("escape", HandleEscape, Some("PlayerView")),
         KeyBinding::new("ctrl-o", OpenFile, Some("PlayerView")),
         KeyBinding::new("ctrl-l", FocusUrl, Some("PlayerView")),
-        KeyBinding::new("a", ToggleAudioPanel, Some("PlayerView")),
-        KeyBinding::new("s", ToggleSubtitlesPanel, Some("PlayerView")),
-        KeyBinding::new("c", ToggleSubtitlesPanel, Some("PlayerView")),
-        KeyBinding::new("i", ToggleInfoPanel, Some("PlayerView")),
+        KeyBinding::new("ctrl-,", OpenSettings, Some("PlayerView")),
+        KeyBinding::new("a", ToggleAudioMenu, Some("PlayerView")),
+        KeyBinding::new("s", ToggleSubtitlesMenu, Some("PlayerView")),
+        KeyBinding::new("c", ToggleSubtitlesMenu, Some("PlayerView")),
+        KeyBinding::new("i", ToggleInfoMenu, Some("PlayerView")),
     ]);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SidePanel {
+enum AppScreen {
+    Home,
+    Player,
+    Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveMenu {
+    Speed,
     Audio,
     Subtitles,
+    More,
     Info,
 }
 
-const SPEED_PRESETS: [f64; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecentFilter {
+    All,
+    Files,
+    Streams,
+}
+
+struct HudOverlay {
+    icon: LucideIcon,
+    label: String,
+    shown_at: Instant,
+}
+
+const SPEED_PRESETS: [f64; 9] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0];
+const DEFAULT_SPEED_PRESETS: [f64; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+const SEEK_STEP_PRESETS: [f64; 4] = [5.0, 10.0, 15.0, 30.0];
 
 pub struct PlayerView {
+    store: Store,
+    screen: AppScreen,
+    settings_return_screen: AppScreen,
+    recent_filter: RecentFilter,
+    confirm_clear_history: bool,
+
     player: Option<MpvPlayer>,
     backend: Option<SurfaceBackend>,
     hwdec_active: Option<String>,
     api_version: Option<(u16, u16)>,
     error_message: Option<SharedString>,
 
+    current_source: Option<String>,
     title: Option<SharedString>,
-    has_media: bool,
+    pending_resume_secs: Option<f64>,
     paused: bool,
     eof_reached: bool,
     position_secs: f64,
@@ -101,13 +138,14 @@ pub struct PlayerView {
     audio_delay_secs: f64,
     sub_delay_secs: f64,
     tracks: Vec<TrackInfo>,
-    active_panel: Option<SidePanel>,
-    hud_message: Option<(String, Instant)>,
+    active_menu: Option<ActiveMenu>,
+    hud: Option<HudOverlay>,
     video_size: Option<(u32, u32)>,
 
     current_frame: Option<Arc<RenderImage>>,
     retired_frames: Vec<Arc<RenderImage>>,
     last_pointer_move: Instant,
+    last_progress_save: Instant,
     controls_visible: bool,
     last_surface_size: (u32, u32),
     seek_bar_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -123,7 +161,6 @@ pub struct PlayerView {
     url_input: Entity<InputState>,
     volume_slider: Entity<SliderState>,
     focus_handle: FocusHandle,
-    recent_items: Vec<RecentItem>,
 
     _subscriptions: Vec<Subscription>,
     _poll_task: Task<()>,
@@ -135,6 +172,12 @@ impl PlayerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let store = Store::load();
+        let settings = store.settings().clone();
+        let initial_volume = settings.volume.clamp(0.0, 150.0);
+        let initial_muted = settings.muted;
+        let initial_speed = settings.default_speed.clamp(0.25, 4.0);
+
         let url_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Paste a stream URL or local file path and press Enter")
@@ -144,12 +187,20 @@ impl PlayerView {
                 .min(0.0)
                 .max(150.0)
                 .step(1.0)
-                .default_value(100.0)
+                .default_value(initial_volume as f32)
         });
         let focus_handle = cx.focus_handle();
 
-        let (player, backend, error_message) = match MpvPlayer::spawn(1280, 720) {
+        let (player, backend, error_message) = match MpvPlayer::spawn_with_options(
+            1280,
+            720,
+            settings.hwdec_enabled,
+            settings.auto_load_subtitles,
+        ) {
             Ok(p) => {
+                let _ = p.set_volume(initial_volume);
+                let _ = p.set_muted(initial_muted);
+                let _ = p.set_speed(initial_speed);
                 let b = p.backend();
                 (Some(p), Some(b), None)
             }
@@ -187,6 +238,11 @@ impl PlayerView {
                 if let Some(player) = &this.player {
                     let _ = player.set_volume(next);
                 }
+                this.store.settings_mut().volume = next;
+                this.store.settings_mut().muted = this.muted;
+                if matches!(event, SliderEvent::Release(_)) {
+                    let _ = this.store.save();
+                }
                 cx.notify();
             }),
         );
@@ -208,29 +264,36 @@ impl PlayerView {
         });
 
         let mut view = Self {
+            store,
+            screen: AppScreen::Home,
+            settings_return_screen: AppScreen::Home,
+            recent_filter: RecentFilter::All,
+            confirm_clear_history: false,
             player,
             backend,
             hwdec_active: None,
             api_version: None,
             error_message,
+            current_source: None,
             title: None,
-            has_media: false,
+            pending_resume_secs: None,
             paused: false,
             eof_reached: false,
             position_secs: 0.0,
             duration_secs: 0.0,
-            volume: 100.0,
-            muted: false,
-            speed: 1.0,
+            volume: initial_volume,
+            muted: initial_muted,
+            speed: initial_speed,
             audio_delay_secs: 0.0,
             sub_delay_secs: 0.0,
             tracks: Vec::new(),
-            active_panel: None,
-            hud_message: None,
+            active_menu: None,
+            hud: None,
             video_size: None,
             current_frame: None,
             retired_frames: Vec::new(),
             last_pointer_move: Instant::now(),
+            last_progress_save: Instant::now(),
             controls_visible: true,
             last_surface_size: (1280, 720),
             seek_bar_bounds: Rc::new(Cell::new(Bounds::default())),
@@ -244,7 +307,6 @@ impl PlayerView {
             url_input,
             volume_slider,
             focus_handle,
-            recent_items: Vec::new(),
             _subscriptions: subscriptions,
             _poll_task: poll_task,
         };
@@ -260,7 +322,10 @@ impl PlayerView {
         let mut dirty = false;
 
         // Defer automatic update check by 2 seconds so launch stays instant.
-        if !self.auto_update_checked && self.started_at.elapsed() >= Duration::from_secs(2) {
+        if !self.auto_update_checked
+            && self.store.settings().auto_check_updates
+            && self.started_at.elapsed() >= Duration::from_secs(2)
+        {
             self.auto_update_checked = true;
             self.updater.check_now();
         }
@@ -269,6 +334,9 @@ impl PlayerView {
             self.update_state = state;
             dirty = true;
         }
+
+        let mut pending_seek: Option<f64> = None;
+        let mut resumed_hud: Option<f64> = None;
 
         if let Some(player) = &self.player {
             for event in player.poll_events() {
@@ -282,14 +350,29 @@ impl PlayerView {
                         self.api_version = Some(api_version);
                     }
                     PlayerEvent::FileLoaded { title } => {
-                        self.has_media = true;
-                        self.error_message = None;
-                        if !title.is_empty() {
-                            self.title = Some(SharedString::from(title));
+                        // Only update title if we are actively playing a source;
+                        // never let a late event drag the user back from Home/Settings.
+                        if self.current_source.is_some() && !title.is_empty() {
+                            self.title = Some(SharedString::from(title.clone()));
+                            if let Some(src) = &self.current_source {
+                                self.store.update_progress(
+                                    src,
+                                    Some(&title),
+                                    self.position_secs,
+                                    self.duration_secs,
+                                );
+                            }
+                        }
+                        if self.current_source.is_some()
+                            && let Some(resume_at) = self.pending_resume_secs.take()
+                        {
+                            pending_seek = Some(resume_at);
                         }
                     }
                     PlayerEvent::Ended { error } => {
-                        if let Some(err) = error {
+                        if self.current_source.is_some()
+                            && let Some(err) = error
+                        {
                             self.error_message = Some(SharedString::from(format!(
                                 "Playback stopped: {err}. Check the file or link and try again."
                             )));
@@ -316,7 +399,14 @@ impl PlayerView {
                 }
             }
 
-            if let Some(frame) = player.take_latest_frame()
+            if let Some(target) = pending_seek {
+                let _ = player.seek_absolute(target);
+                self.position_secs = target;
+                resumed_hud = Some(target);
+            }
+
+            if self.screen == AppScreen::Player
+                && let Some(frame) = player.take_latest_frame()
                 && let Some(next_img) = frame_to_render_image(frame)
             {
                 if let Some(prev) = self.current_frame.replace(next_img) {
@@ -326,18 +416,32 @@ impl PlayerView {
             }
         }
 
-        if let Some((_, shown_at)) = &self.hud_message
-            && shown_at.elapsed() >= Duration::from_millis(1200)
+        if let Some(target) = resumed_hud {
+            self.show_hud(
+                LucideIcon::RotateCcw,
+                format!("Resumed at {}", format_time(target)),
+            );
+        }
+
+        // Persist playback progress periodically so crash/exit keeps resume position.
+        if self.screen == AppScreen::Player
+            && self.current_source.is_some()
+            && self.last_progress_save.elapsed() >= Duration::from_secs(5)
         {
-            self.hud_message = None;
+            self.persist_current_progress();
+        }
+
+        if let Some(hud) = &self.hud
+            && hud.shown_at.elapsed() >= Duration::from_millis(1200)
+        {
+            self.hud = None;
             dirty = true;
         }
 
-        let should_show = !self.has_media
-            || self.paused
+        let should_show = self.screen != AppScreen::Player
             || self.seek_dragging
             || self.seek_hovered
-            || self.active_panel.is_some()
+            || self.active_menu.is_some()
             || self.last_pointer_move.elapsed() < Duration::from_secs(2);
         if should_show != self.controls_visible {
             self.controls_visible = should_show;
@@ -349,7 +453,28 @@ impl PlayerView {
         }
     }
 
+    fn persist_current_progress(&mut self) {
+        self.last_progress_save = Instant::now();
+        let Some(src) = self.current_source.clone() else {
+            return;
+        };
+        let title = self.title.as_ref().map(|s| s.to_string());
+        // If playback finished within 5 seconds of the end, clear resume position.
+        let pos = if self.duration_secs > 10.0 && self.position_secs >= self.duration_secs - 5.0 {
+            0.0
+        } else {
+            self.position_secs
+        };
+        self.store
+            .update_progress(&src, title.as_deref(), pos, self.duration_secs);
+        let _ = self.store.save();
+    }
+
     fn open_source(&mut self, source: String, cx: &mut Context<Self>) {
+        if self.current_source.is_some() {
+            self.persist_current_progress();
+        }
+
         let Some(player) = &self.player else {
             self.error_message = Some(SharedString::from(
                 "libmpv-2.dll is not loaded. Place libmpv-2.dll next to v-player.exe.",
@@ -358,36 +483,98 @@ impl PlayerView {
             return;
         };
 
-        let label = std::path::Path::new(&source)
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| source.clone());
-        self.title = Some(SharedString::from(label.clone()));
+        let trimmed = source.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+
+        let label = display_title_for_source(&trimmed);
+        let saved_item = self.store.find_recent(&trimmed).cloned();
+        let resume_at = if self.store.settings().remember_position {
+            saved_item.and_then(|item| {
+                let near_end =
+                    item.duration_secs > 10.0 && item.position_secs >= item.duration_secs - 5.0;
+                if item.position_secs > 5.0 && !near_end {
+                    Some(item.position_secs)
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+
+        self.store.record_recent(&trimmed, &label);
+        self.current_source = Some(trimmed.clone());
+        self.title = Some(SharedString::from(label));
+        self.pending_resume_secs = resume_at;
         self.error_message = None;
-        self.has_media = true;
+        self.screen = AppScreen::Player;
         self.paused = false;
         self.eof_reached = false;
         self.position_secs = 0.0;
         self.duration_secs = 0.0;
         self.tracks.clear();
+        self.active_menu = None;
         self.last_pointer_move = Instant::now();
+        self.last_progress_save = Instant::now();
         self.controls_visible = true;
 
-        self.recent_items.retain(|item| item.source != source);
-        self.recent_items.insert(
-            0,
-            RecentItem {
-                source: source.clone(),
-                title: label,
-                position_secs: 0.0,
-                duration_secs: 0.0,
-            },
-        );
-        self.recent_items.truncate(10);
-
-        if let Err(err) = player.load(source) {
+        let default_speed = self.store.settings().default_speed.clamp(0.25, 4.0);
+        self.speed = default_speed;
+        let _ = player.set_speed(default_speed);
+        if let Err(err) = player.load(trimmed) {
             self.error_message = Some(SharedString::from(format!("Could not open media: {err}")));
         }
+        cx.notify();
+    }
+
+    fn return_to_home(&mut self, cx: &mut Context<Self>) {
+        self.persist_current_progress();
+        if let Some(player) = &self.player {
+            let _ = player.stop();
+        }
+        self.screen = AppScreen::Home;
+        self.current_source = None;
+        self.pending_resume_secs = None;
+        self.paused = false;
+        self.eof_reached = false;
+        self.title = None;
+        self.tracks.clear();
+        self.active_menu = None;
+        self.hud = None;
+        self.position_secs = 0.0;
+        self.duration_secs = 0.0;
+        self.video_size = None;
+        if let Some(prev) = self.current_frame.take() {
+            self.retired_frames.push(prev);
+        }
+        self.controls_visible = true;
+        cx.notify();
+    }
+
+    fn open_settings(&mut self, cx: &mut Context<Self>) {
+        if self.screen != AppScreen::Settings {
+            self.settings_return_screen = self.screen;
+            self.screen = AppScreen::Settings;
+            self.active_menu = None;
+            self.confirm_clear_history = false;
+            cx.notify();
+        }
+    }
+
+    fn close_settings(&mut self, cx: &mut Context<Self>) {
+        self.confirm_clear_history = false;
+        self.screen = match self.settings_return_screen {
+            AppScreen::Player if self.current_source.is_some() => AppScreen::Player,
+            _ => AppScreen::Home,
+        };
+        cx.notify();
+    }
+
+    fn update_settings(&mut self, f: impl FnOnce(&mut AppSettings), cx: &mut Context<Self>) {
+        f(self.store.settings_mut());
+        let _ = self.store.save();
         cx.notify();
     }
 
@@ -413,7 +600,37 @@ impl PlayerView {
         .detach();
     }
 
+    fn prompt_open_subtitle(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Load subtitle file".into()),
+        });
+        cx.spawn(async move |weak, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let sub_path = path.to_string_lossy().into_owned();
+            let _ = weak.update(cx, |this, cx| {
+                if let Some(player) = &this.player {
+                    let _ = player.load_subtitle_file(sub_path);
+                }
+                this.active_menu = None;
+                this.show_hud(LucideIcon::Captions, "Subtitle loaded");
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn adjust_volume(&mut self, delta: f64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.screen != AppScreen::Player {
+            return;
+        }
         let next = (self.volume + delta).clamp(0.0, 150.0);
         self.volume = next;
         if next > 0.0 && self.muted {
@@ -425,11 +642,20 @@ impl PlayerView {
         if let Some(player) = &self.player {
             let _ = player.set_volume(next);
         }
+        self.store.settings_mut().volume = next;
+        self.store.settings_mut().muted = self.muted;
+        let _ = self.store.save();
         self.volume_slider.update(cx, |slider, cx| {
             slider.set_value(next as f32, window, cx);
         });
-        self.last_pointer_move = Instant::now();
-        self.controls_visible = true;
+        let icon = if self.muted || next <= 0.1 {
+            LucideIcon::VolumeX
+        } else if next < 50.0 {
+            LucideIcon::Volume1
+        } else {
+            LucideIcon::Volume2
+        };
+        self.show_hud(icon, format!("Volume {}%", next.round() as i32));
         cx.notify();
     }
 
@@ -454,39 +680,55 @@ impl PlayerView {
         }
     }
 
-    fn toggle_pause(&mut self, cx: &mut Context<Self>) {
-        if !self.has_media {
+    fn toggle_pause(&mut self, reveal_controls: bool, cx: &mut Context<Self>) {
+        if self.screen != AppScreen::Player {
             return;
         }
         let Some(player) = &self.player else {
             return;
         };
-        if self.eof_reached && self.paused {
+        let next_paused = if self.eof_reached && self.paused {
             let _ = player.seek_absolute(0.0);
             self.position_secs = 0.0;
             self.eof_reached = false;
             self.paused = false;
             let _ = player.set_paused(false);
+            false
         } else {
             let next = !self.paused;
             self.paused = next;
             let _ = player.set_paused(next);
+            next
+        };
+        if reveal_controls {
+            self.last_pointer_move = Instant::now();
+            self.controls_visible = true;
+        } else if next_paused {
+            self.show_hud(LucideIcon::Pause, "Paused");
+        } else {
+            self.show_hud(LucideIcon::Play, "Playing");
         }
-        self.last_pointer_move = Instant::now();
-        self.controls_visible = true;
         cx.notify();
     }
 
-    fn show_hud(&mut self, message: impl Into<String>) {
-        self.hud_message = Some((message.into(), Instant::now()));
+    fn show_hud(&mut self, icon: LucideIcon, message: impl Into<String>) {
+        self.hud = Some(HudOverlay {
+            icon,
+            label: message.into(),
+            shown_at: Instant::now(),
+        });
     }
 
-    fn toggle_panel(&mut self, panel: SidePanel, cx: &mut Context<Self>) {
-        if self.active_panel == Some(panel) {
-            self.active_panel = None;
+    fn toggle_menu(&mut self, menu: ActiveMenu, cx: &mut Context<Self>) {
+        if self.active_menu == Some(menu) {
+            self.active_menu = None;
         } else {
-            self.active_panel = Some(panel);
-            if let Some(player) = &self.player {
+            self.active_menu = Some(menu);
+            if matches!(
+                menu,
+                ActiveMenu::Audio | ActiveMenu::Subtitles | ActiveMenu::Info
+            ) && let Some(player) = &self.player
+            {
                 let _ = player.refresh_tracks();
             }
         }
@@ -495,140 +737,90 @@ impl PlayerView {
         cx.notify();
     }
 
-    fn return_to_start(&mut self, cx: &mut Context<Self>) {
+    fn set_speed_value(&mut self, next: f64, reveal_controls: bool, cx: &mut Context<Self>) {
+        let clamped = next.clamp(0.25, 4.0);
+        self.speed = clamped;
         if let Some(player) = &self.player {
-            let _ = player.stop();
+            let _ = player.set_speed(clamped);
         }
-        self.has_media = false;
-        self.paused = false;
-        self.eof_reached = false;
-        self.title = None;
-        self.tracks.clear();
-        self.active_panel = None;
-        self.position_secs = 0.0;
-        self.duration_secs = 0.0;
-        if let Some(prev) = self.current_frame.take() {
-            self.retired_frames.push(prev);
+        let icon = if (clamped - 1.0).abs() < 0.01 {
+            LucideIcon::RotateCcw
+        } else if clamped < 1.0 {
+            LucideIcon::Rewind
+        } else {
+            LucideIcon::FastForward
+        };
+        self.show_hud(icon, format!("Speed {}", format_speed(clamped)));
+        if reveal_controls {
+            self.last_pointer_move = Instant::now();
+            self.controls_visible = true;
         }
-        self.controls_visible = true;
         cx.notify();
     }
 
-    fn step_speed(&mut self, direction: i32, cx: &mut Context<Self>) {
-        if !self.has_media {
+    fn step_speed(&mut self, direction: i32, reveal_controls: bool, cx: &mut Context<Self>) {
+        if self.screen != AppScreen::Player {
             return;
         }
         let idx = SPEED_PRESETS
             .iter()
             .position(|p| (*p - self.speed).abs() < 0.01)
-            .unwrap_or(2) as i32;
+            .unwrap_or_else(|| {
+                // Find the closest preset when speed was set to a custom value.
+                SPEED_PRESETS
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, a), (_, b)| {
+                        (**a - self.speed)
+                            .abs()
+                            .total_cmp(&(**b - self.speed).abs())
+                    })
+                    .map(|(i, _)| i)
+                    .unwrap_or(3)
+            }) as i32;
         let next_idx = (idx + direction).clamp(0, SPEED_PRESETS.len() as i32 - 1) as usize;
-        let next = SPEED_PRESETS[next_idx];
-        self.speed = next;
+        self.set_speed_value(SPEED_PRESETS[next_idx], reveal_controls, cx);
+    }
+
+    fn seek_by(&mut self, delta: f64, cx: &mut Context<Self>) {
+        if self.screen != AppScreen::Player {
+            return;
+        }
+        let target = if self.duration_secs > 0.0 {
+            (self.position_secs + delta).clamp(0.0, self.duration_secs)
+        } else {
+            (self.position_secs + delta).max(0.0)
+        };
+        self.position_secs = target;
         if let Some(player) = &self.player {
-            let _ = player.set_speed(next);
+            let _ = player.seek_relative(delta);
         }
-        self.show_hud(format!("Speed {}", format_speed(next)));
-        self.last_pointer_move = Instant::now();
-        self.controls_visible = true;
+        let (icon, sign) = if delta < 0.0 {
+            (LucideIcon::Rewind, "-")
+        } else {
+            (LucideIcon::FastForward, "+")
+        };
+        let amount = delta.abs().round() as i64;
+        self.show_hud(icon, format!("{sign}{amount}s · {}", format_time(target)));
         cx.notify();
-    }
-
-    fn on_speed_down(&mut self, _: &SpeedDown, _: &mut Window, cx: &mut Context<Self>) {
-        self.step_speed(-1, cx);
-    }
-
-    fn on_speed_up(&mut self, _: &SpeedUp, _: &mut Window, cx: &mut Context<Self>) {
-        self.step_speed(1, cx);
-    }
-
-    fn on_toggle_audio_panel(
-        &mut self,
-        _: &ToggleAudioPanel,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.has_media {
-            self.toggle_panel(SidePanel::Audio, cx);
-        }
-    }
-
-    fn on_toggle_subtitles_panel(
-        &mut self,
-        _: &ToggleSubtitlesPanel,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.has_media {
-            self.toggle_panel(SidePanel::Subtitles, cx);
-        }
-    }
-
-    fn on_toggle_info_panel(
-        &mut self,
-        _: &ToggleInfoPanel,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.has_media {
-            self.toggle_panel(SidePanel::Info, cx);
-        }
-    }
-
-    fn prompt_open_subtitle(&mut self, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Load subtitle file".into()),
-        });
-        cx.spawn(async move |weak, cx| {
-            let Ok(Ok(Some(paths))) = rx.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
-                return;
-            };
-            let sub_path = path.to_string_lossy().into_owned();
-            let _ = weak.update(cx, |this, cx| {
-                if let Some(player) = &this.player {
-                    let _ = player.load_subtitle_file(sub_path);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
     }
 
     fn on_toggle_pause(&mut self, _: &TogglePause, _: &mut Window, cx: &mut Context<Self>) {
-        self.toggle_pause(cx);
+        self.toggle_pause(false, cx);
     }
 
     fn on_seek_back(&mut self, _: &SeekBack, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(player) = &self.player {
-            let _ = player.seek_relative(-5.0);
-        }
-        self.last_pointer_move = Instant::now();
-        self.controls_visible = true;
-        cx.notify();
+        let step = self.store.settings().seek_step_secs;
+        self.seek_by(-step, cx);
     }
 
     fn on_seek_forward(&mut self, _: &SeekForward, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(player) = &self.player {
-            let _ = player.seek_relative(5.0);
-        }
-        self.last_pointer_move = Instant::now();
-        self.controls_visible = true;
-        cx.notify();
+        let step = self.store.settings().seek_step_secs;
+        self.seek_by(step, cx);
     }
 
     fn on_seek_back_large(&mut self, _: &SeekBackLarge, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(player) = &self.player {
-            let _ = player.seek_relative(-10.0);
-        }
-        self.last_pointer_move = Instant::now();
-        self.controls_visible = true;
-        cx.notify();
+        self.seek_by(-10.0, cx);
     }
 
     fn on_seek_forward_large(
@@ -637,12 +829,7 @@ impl PlayerView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(player) = &self.player {
-            let _ = player.seek_relative(10.0);
-        }
-        self.last_pointer_move = Instant::now();
-        self.controls_visible = true;
-        cx.notify();
+        self.seek_by(10.0, cx);
     }
 
     fn on_volume_up(&mut self, _: &VolumeUp, window: &mut Window, cx: &mut Context<Self>) {
@@ -653,14 +840,41 @@ impl PlayerView {
         self.adjust_volume(-5.0, window, cx);
     }
 
+    fn on_speed_down(&mut self, _: &SpeedDown, _: &mut Window, cx: &mut Context<Self>) {
+        self.step_speed(-1, false, cx);
+    }
+
+    fn on_speed_up(&mut self, _: &SpeedUp, _: &mut Window, cx: &mut Context<Self>) {
+        self.step_speed(1, false, cx);
+    }
+
+    fn on_speed_reset(&mut self, _: &SpeedReset, _: &mut Window, cx: &mut Context<Self>) {
+        if self.screen == AppScreen::Player {
+            self.set_speed_value(1.0, false, cx);
+        }
+    }
+
     fn on_toggle_mute(&mut self, _: &ToggleMute, _: &mut Window, cx: &mut Context<Self>) {
+        if self.screen != AppScreen::Player {
+            return;
+        }
         let next = !self.muted;
         self.muted = next;
         if let Some(player) = &self.player {
             let _ = player.set_muted(next);
         }
-        self.last_pointer_move = Instant::now();
-        self.controls_visible = true;
+        self.store.settings_mut().muted = next;
+        let _ = self.store.save();
+        if next {
+            self.show_hud(LucideIcon::VolumeX, "Muted");
+        } else {
+            let icon = if self.volume < 50.0 {
+                LucideIcon::Volume1
+            } else {
+                LucideIcon::Volume2
+            };
+            self.show_hud(icon, format!("Volume {}%", self.volume.round() as i32));
+        }
         cx.notify();
     }
 
@@ -670,22 +884,21 @@ impl PlayerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        window.toggle_fullscreen();
-        cx.notify();
+        if self.screen == AppScreen::Player {
+            window.toggle_fullscreen();
+            cx.notify();
+        }
     }
 
-    fn on_exit_fullscreen(
-        &mut self,
-        _: &ExitFullscreen,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.active_panel.is_some() {
-            self.active_panel = None;
+    fn on_handle_escape(&mut self, _: &HandleEscape, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_menu.is_some() {
+            self.active_menu = None;
             cx.notify();
         } else if window.is_fullscreen() {
             window.toggle_fullscreen();
             cx.notify();
+        } else if self.screen == AppScreen::Settings {
+            self.close_settings(cx);
         }
     }
 
@@ -694,9 +907,48 @@ impl PlayerView {
     }
 
     fn on_focus_url(&mut self, _: &FocusUrl, window: &mut Window, cx: &mut Context<Self>) {
+        if self.screen != AppScreen::Home {
+            self.return_to_home(cx);
+        }
         self.url_input.update(cx, |input, cx| {
             input.focus(window, cx);
         });
+    }
+
+    fn on_open_settings(&mut self, _: &OpenSettings, _: &mut Window, cx: &mut Context<Self>) {
+        if self.screen == AppScreen::Settings {
+            self.close_settings(cx);
+        } else {
+            self.open_settings(cx);
+        }
+    }
+
+    fn on_toggle_audio_menu(
+        &mut self,
+        _: &ToggleAudioMenu,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.screen == AppScreen::Player {
+            self.toggle_menu(ActiveMenu::Audio, cx);
+        }
+    }
+
+    fn on_toggle_subtitles_menu(
+        &mut self,
+        _: &ToggleSubtitlesMenu,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.screen == AppScreen::Player {
+            self.toggle_menu(ActiveMenu::Subtitles, cx);
+        }
+    }
+
+    fn on_toggle_info_menu(&mut self, _: &ToggleInfoMenu, _: &mut Window, cx: &mut Context<Self>) {
+        if self.screen == AppScreen::Player {
+            self.toggle_menu(ActiveMenu::Info, cx);
+        }
     }
 
     fn sync_surface_size(&mut self, bounds: Bounds<Pixels>) {
@@ -729,12 +981,7 @@ impl PlayerView {
             .rounded(px(8.))
             .cursor_pointer()
             .when(active, |s| s.bg(palette.downloaded.opacity(0.24)))
-            .text_color(if active {
-                palette.downloaded
-            } else {
-                palette.text.opacity(0.88)
-            })
-            .hover(|s| s.bg(palette.raised).text_color(palette.played))
+            .hover(|s| s.bg(palette.raised))
             .active(|s| s.bg(palette.track))
             .tooltip(move |window, cx| Tooltip::new(tooltip_text).build(window, cx))
             .on_click(cx.listener(move |this, _, window, cx| {
@@ -748,11 +995,12 @@ impl PlayerView {
             }))
     }
 
-    fn render_side_panel(&mut self, panel: SidePanel, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_popover_menu(
+        &mut self,
+        menu: ActiveMenu,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let palette = PlayerPalette::default();
-        let is_audio = panel == SidePanel::Audio;
-        let is_subs = panel == SidePanel::Subtitles;
-        let is_info = panel == SidePanel::Info;
         let audio_tracks: Vec<TrackInfo> = self
             .tracks
             .iter()
@@ -788,16 +1036,29 @@ impl PlayerView {
             Some((maj, min)) => format!("{maj}.{min}"),
             None => "—".to_string(),
         };
+        let source_display = self
+            .current_source
+            .clone()
+            .unwrap_or_else(|| "—".to_string());
         let app_ver = format!("v{}", env!("CARGO_PKG_VERSION"));
 
+        let (title, width) = match menu {
+            ActiveMenu::Speed => ("Playback speed", px(252.)),
+            ActiveMenu::Audio => ("Audio", px(280.)),
+            ActiveMenu::Subtitles => ("Subtitles", px(288.)),
+            ActiveMenu::More => ("Menu", px(220.)),
+            ActiveMenu::Info => ("Media info", px(300.)),
+        };
+
         v_flex()
-            .id("side-panel")
-            .w(px(308.))
-            .h_full()
-            .flex_shrink_0()
-            .bg(palette.panel)
-            .border_l_1()
+            .id("active-popover")
+            .w(width)
+            .max_h(px(400.))
+            .rounded(px(12.))
+            .bg(palette.panel.opacity(0.97))
+            .border_1()
             .border_color(palette.panel_border)
+            .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
@@ -805,151 +1066,198 @@ impl PlayerView {
                 h_flex()
                     .w_full()
                     .px_3()
-                    .py_2p5()
+                    .py_2()
                     .items_center()
                     .justify_between()
                     .border_b_1()
                     .border_color(palette.panel_border)
                     .child(
-                        h_flex()
-                            .gap_1()
-                            .child(panel_tab(
-                                "tab-audio",
-                                "Audio",
-                                is_audio,
-                                palette,
-                                cx.listener(|this, _, _, cx| {
-                                    this.active_panel = Some(SidePanel::Audio);
-                                    if let Some(player) = &this.player {
-                                        let _ = player.refresh_tracks();
-                                    }
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(panel_tab(
-                                "tab-subtitles",
-                                "Subtitles",
-                                is_subs,
-                                palette,
-                                cx.listener(|this, _, _, cx| {
-                                    this.active_panel = Some(SidePanel::Subtitles);
-                                    if let Some(player) = &this.player {
-                                        let _ = player.refresh_tracks();
-                                    }
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(panel_tab(
-                                "tab-info",
-                                "Info",
-                                is_info,
-                                palette,
-                                cx.listener(|this, _, _, cx| {
-                                    this.active_panel = Some(SidePanel::Info);
-                                    cx.notify();
-                                }),
-                            )),
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette.text)
+                            .child(title),
                     )
                     .child(
-                        div()
-                            .id("close-side-panel")
-                            .size(px(26.))
-                            .flex()
+                        h_flex()
+                            .gap_1()
                             .items_center()
-                            .justify_center()
-                            .rounded(px(6.))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(palette.raised))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.active_panel = None;
-                                cx.notify();
-                            }))
+                            .when(
+                                matches!(menu, ActiveMenu::Audio | ActiveMenu::Subtitles),
+                                |row| {
+                                    row.child(
+                                        div()
+                                            .id("popover-refresh")
+                                            .size(px(22.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(px(5.))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(palette.raised))
+                                            .tooltip(|window, cx| {
+                                                Tooltip::new("Refresh tracks").build(window, cx)
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let Some(player) = &this.player {
+                                                    let _ = player.refresh_tracks();
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                Icon::new(LucideIcon::RefreshCw)
+                                                    .size(px(12.))
+                                                    .text_color(palette.secondary_text),
+                                            ),
+                                    )
+                                },
+                            )
                             .child(
-                                Icon::new(LucideIcon::X)
-                                    .size(px(14.))
-                                    .text_color(palette.secondary_text),
+                                div()
+                                    .id("popover-close")
+                                    .size(px(22.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(5.))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(palette.raised))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.active_menu = None;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        Icon::new(LucideIcon::X)
+                                            .size(px(12.))
+                                            .text_color(palette.secondary_text),
+                                    ),
                             ),
                     ),
             )
             .child(
                 v_flex()
-                    .id("side-panel-scroll")
-                    .flex_1()
-                    .min_h_0()
+                    .id("popover-scroll")
                     .overflow_y_scroll()
-                    .p_3()
-                    .gap_4()
-                    .when(is_audio, |el| {
+                    .p_2p5()
+                    .gap_2p5()
+                    .when(menu == ActiveMenu::Speed, |el| {
+                        el.child(h_flex().flex_wrap().gap_1p5().children(
+                            SPEED_PRESETS.into_iter().map(|preset| {
+                                let selected = (speed - preset).abs() < 0.01;
+                                let is_normal = (preset - 1.0).abs() < 0.01;
+                                let label = if is_normal {
+                                    "1×".to_string()
+                                } else {
+                                    format_speed(preset)
+                                };
+                                div()
+                                    .id(ElementId::Name(SharedString::from(format!(
+                                        "spd-{preset}"
+                                    ))))
+                                    .w(px(68.))
+                                    .py_1p5()
+                                    .rounded(px(6.))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(12.))
+                                    .font_weight(if selected {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .bg(if selected {
+                                        palette.downloaded.opacity(0.28)
+                                    } else {
+                                        palette.raised
+                                    })
+                                    .text_color(if selected {
+                                        palette.played
+                                    } else {
+                                        palette.text
+                                    })
+                                    .hover(|s| s.bg(palette.track))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_speed_value(preset, false, cx);
+                                    }))
+                                    .child(label)
+                            }),
+                        ))
+                        .child(
+                            h_flex()
+                                .pt_1()
+                                .border_t_1()
+                                .border_color(palette.panel_border)
+                                .gap_1p5()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .id("speed-step-minus")
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded(px(6.))
+                                        .bg(palette.raised)
+                                        .cursor_pointer()
+                                        .text_size(px(12.))
+                                        .text_color(palette.text)
+                                        .hover(|s| s.bg(palette.track))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.step_speed(-1, false, cx);
+                                        }))
+                                        .child("-"),
+                                )
+                                .child(
+                                    div()
+                                        .id("speed-reset-normal")
+                                        .flex_1()
+                                        .py_1()
+                                        .rounded(px(6.))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap_1p5()
+                                        .text_size(px(12.))
+                                        .bg(if (speed - 1.0).abs() < 0.01 {
+                                            palette.window_bg
+                                        } else {
+                                            palette.downloaded.opacity(0.22)
+                                        })
+                                        .text_color(if (speed - 1.0).abs() < 0.01 {
+                                            palette.secondary_text
+                                        } else {
+                                            palette.played
+                                        })
+                                        .hover(|s| s.bg(palette.track))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.set_speed_value(1.0, false, cx);
+                                        }))
+                                        .child("Normal (1×)"),
+                                )
+                                .child(
+                                    div()
+                                        .id("speed-step-plus")
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded(px(6.))
+                                        .bg(palette.raised)
+                                        .cursor_pointer()
+                                        .text_size(px(12.))
+                                        .text_color(palette.text)
+                                        .hover(|s| s.bg(palette.track))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.step_speed(1, false, cx);
+                                        }))
+                                        .child("+"),
+                                ),
+                        )
+                    })
+                    .when(menu == ActiveMenu::Audio, |el| {
                         el.child(
                             v_flex()
-                                .gap_2()
-                                .child(section_label("Playback speed", palette))
-                                .child(h_flex().flex_wrap().gap_1p5().children(
-                                    SPEED_PRESETS.into_iter().map(|preset| {
-                                        let selected = (speed - preset).abs() < 0.01;
-                                        let id = ElementId::Name(SharedString::from(format!(
-                                            "speed-{preset}"
-                                        )));
-                                        div()
-                                            .id(id)
-                                            .px_2p5()
-                                            .py_1()
-                                            .rounded(px(6.))
-                                            .cursor_pointer()
-                                            .text_size(px(12.))
-                                            .bg(if selected {
-                                                palette.downloaded.opacity(0.28)
-                                            } else {
-                                                palette.raised
-                                            })
-                                            .text_color(if selected {
-                                                palette.played
-                                            } else {
-                                                palette.text
-                                            })
-                                            .hover(|s| s.bg(palette.track))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.speed = preset;
-                                                if let Some(player) = &this.player {
-                                                    let _ = player.set_speed(preset);
-                                                }
-                                                this.show_hud(format!(
-                                                    "Speed {}",
-                                                    format_speed(preset)
-                                                ));
-                                                cx.notify();
-                                            }))
-                                            .child(format_speed(preset))
-                                    }),
-                                )),
-                        )
-                        .child(
-                            v_flex()
-                                .gap_1p5()
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(section_label("Audio tracks", palette))
-                                        .child(
-                                            div()
-                                                .id("refresh-audio-tracks")
-                                                .px_1p5()
-                                                .py_0p5()
-                                                .rounded(px(4.))
-                                                .cursor_pointer()
-                                                .text_size(px(11.))
-                                                .text_color(palette.secondary_text)
-                                                .hover(|s| s.bg(palette.raised).text_color(palette.text))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    if let Some(player) = &this.player {
-                                                        let _ = player.refresh_tracks();
-                                                    }
-                                                    cx.notify();
-                                                }))
-                                                .child("Refresh"),
-                                        ),
-                                )
+                                .gap_1()
                                 .when(audio_tracks.is_empty(), |list| {
                                     list.child(
                                         div()
@@ -957,7 +1265,7 @@ impl PlayerView {
                                             .text_color(palette.secondary_text)
                                             .px_2()
                                             .py_1()
-                                            .child("No audio tracks detected yet. Try Refresh once playback starts."),
+                                            .child("No audio tracks detected yet."),
                                     )
                                 })
                                 .children(audio_tracks.into_iter().map(|track| {
@@ -976,69 +1284,57 @@ impl PlayerView {
                                             if let Some(player) = &this.player {
                                                 let _ = player.set_audio_track(Some(id));
                                             }
-                                            this.show_hud(format!("Audio: {hud_label}"));
+                                            this.active_menu = None;
+                                            this.show_hud(
+                                                LucideIcon::Languages,
+                                                format!("Audio: {hud_label}"),
+                                            );
                                             cx.notify();
                                         }),
                                     )
                                 })),
                         )
-                        .child(delay_controls(
-                            "Audio delay",
-                            audio_delay,
-                            palette,
-                            cx.listener(|this, _, _, cx| {
-                                let next = ((this.audio_delay_secs - 0.1) * 100.0).round() / 100.0;
-                                this.audio_delay_secs = next;
-                                if let Some(player) = &this.player {
-                                    let _ = player.set_audio_delay(next);
-                                }
-                                cx.notify();
-                            }),
-                            cx.listener(|this, _, _, cx| {
-                                this.audio_delay_secs = 0.0;
-                                if let Some(player) = &this.player {
-                                    let _ = player.set_audio_delay(0.0);
-                                }
-                                cx.notify();
-                            }),
-                            cx.listener(|this, _, _, cx| {
-                                let next = ((this.audio_delay_secs + 0.1) * 100.0).round() / 100.0;
-                                this.audio_delay_secs = next;
-                                if let Some(player) = &this.player {
-                                    let _ = player.set_audio_delay(next);
-                                }
-                                cx.notify();
-                            }),
-                        ))
+                        .child(
+                            div()
+                                .pt_2()
+                                .border_t_1()
+                                .border_color(palette.panel_border)
+                                .child(delay_controls(
+                                    "Audio delay",
+                                    audio_delay,
+                                    palette,
+                                    cx.listener(|this, _, _, cx| {
+                                        let next =
+                                            ((this.audio_delay_secs - 0.1) * 100.0).round() / 100.0;
+                                        this.audio_delay_secs = next;
+                                        if let Some(player) = &this.player {
+                                            let _ = player.set_audio_delay(next);
+                                        }
+                                        cx.notify();
+                                    }),
+                                    cx.listener(|this, _, _, cx| {
+                                        this.audio_delay_secs = 0.0;
+                                        if let Some(player) = &this.player {
+                                            let _ = player.set_audio_delay(0.0);
+                                        }
+                                        cx.notify();
+                                    }),
+                                    cx.listener(|this, _, _, cx| {
+                                        let next =
+                                            ((this.audio_delay_secs + 0.1) * 100.0).round() / 100.0;
+                                        this.audio_delay_secs = next;
+                                        if let Some(player) = &this.player {
+                                            let _ = player.set_audio_delay(next);
+                                        }
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
                     })
-                    .when(is_subs, |el| {
+                    .when(menu == ActiveMenu::Subtitles, |el| {
                         el.child(
                             v_flex()
-                                .gap_1p5()
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(section_label("Subtitle tracks", palette))
-                                        .child(
-                                            div()
-                                                .id("refresh-sub-tracks")
-                                                .px_1p5()
-                                                .py_0p5()
-                                                .rounded(px(4.))
-                                                .cursor_pointer()
-                                                .text_size(px(11.))
-                                                .text_color(palette.secondary_text)
-                                                .hover(|s| s.bg(palette.raised).text_color(palette.text))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    if let Some(player) = &this.player {
-                                                        let _ = player.refresh_tracks();
-                                                    }
-                                                    cx.notify();
-                                                }))
-                                                .child("Refresh"),
-                                        ),
-                                )
+                                .gap_1()
                                 .child(track_row(
                                     ElementId::Name("sid-off".into()),
                                     "Off".to_string(),
@@ -1049,7 +1345,8 @@ impl PlayerView {
                                         if let Some(player) = &this.player {
                                             let _ = player.set_subtitle_track(None);
                                         }
-                                        this.show_hud("Subtitles: Off");
+                                        this.active_menu = None;
+                                        this.show_hud(LucideIcon::Captions, "Subtitles: Off");
                                         cx.notify();
                                     }),
                                 ))
@@ -1060,7 +1357,7 @@ impl PlayerView {
                                             .text_color(palette.secondary_text)
                                             .px_2()
                                             .py_1()
-                                            .child("No embedded subtitles detected. Load a .srt, .ass, or .vtt file below."),
+                                            .child("No embedded subtitles detected."),
                                     )
                                 })
                                 .children(sub_tracks.into_iter().map(|track| {
@@ -1079,7 +1376,11 @@ impl PlayerView {
                                             if let Some(player) = &this.player {
                                                 let _ = player.set_subtitle_track(Some(id));
                                             }
-                                            this.show_hud(format!("Subtitles: {hud_label}"));
+                                            this.active_menu = None;
+                                            this.show_hud(
+                                                LucideIcon::Captions,
+                                                format!("Subtitles: {hud_label}"),
+                                            );
                                             cx.notify();
                                         }),
                                     )
@@ -1087,6 +1388,7 @@ impl PlayerView {
                         )
                         .child(
                             Button::new("load-sub-file")
+                                .small()
                                 .label("Load subtitle file…")
                                 .icon(
                                     Icon::new(LucideIcon::FolderOpen)
@@ -1097,55 +1399,118 @@ impl PlayerView {
                                     this.prompt_open_subtitle(cx);
                                 })),
                         )
-                        .child(delay_controls(
-                            "Subtitle delay",
-                            sub_delay,
-                            palette,
-                            cx.listener(|this, _, _, cx| {
-                                let next = ((this.sub_delay_secs - 0.1) * 100.0).round() / 100.0;
-                                this.sub_delay_secs = next;
-                                if let Some(player) = &this.player {
-                                    let _ = player.set_subtitle_delay(next);
-                                }
-                                cx.notify();
-                            }),
-                            cx.listener(|this, _, _, cx| {
-                                this.sub_delay_secs = 0.0;
-                                if let Some(player) = &this.player {
-                                    let _ = player.set_subtitle_delay(0.0);
-                                }
-                                cx.notify();
-                            }),
-                            cx.listener(|this, _, _, cx| {
-                                let next = ((this.sub_delay_secs + 0.1) * 100.0).round() / 100.0;
-                                this.sub_delay_secs = next;
-                                if let Some(player) = &this.player {
-                                    let _ = player.set_subtitle_delay(next);
-                                }
-                                cx.notify();
-                            }),
-                        ))
+                        .child(
+                            div()
+                                .pt_2()
+                                .border_t_1()
+                                .border_color(palette.panel_border)
+                                .child(delay_controls(
+                                    "Subtitle delay",
+                                    sub_delay,
+                                    palette,
+                                    cx.listener(|this, _, _, cx| {
+                                        let next =
+                                            ((this.sub_delay_secs - 0.1) * 100.0).round() / 100.0;
+                                        this.sub_delay_secs = next;
+                                        if let Some(player) = &this.player {
+                                            let _ = player.set_subtitle_delay(next);
+                                        }
+                                        cx.notify();
+                                    }),
+                                    cx.listener(|this, _, _, cx| {
+                                        this.sub_delay_secs = 0.0;
+                                        if let Some(player) = &this.player {
+                                            let _ = player.set_subtitle_delay(0.0);
+                                        }
+                                        cx.notify();
+                                    }),
+                                    cx.listener(|this, _, _, cx| {
+                                        let next =
+                                            ((this.sub_delay_secs + 0.1) * 100.0).round() / 100.0;
+                                        this.sub_delay_secs = next;
+                                        if let Some(player) = &this.player {
+                                            let _ = player.set_subtitle_delay(next);
+                                        }
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
                     })
-                    .when(is_info, |el| {
+                    .when(menu == ActiveMenu::More, |el| {
                         el.child(
                             v_flex()
-                                .gap_2()
-                                .child(section_label("Stream & engine", palette))
+                                .gap_0p5()
+                                .child(menu_row(
+                                    "menu-info",
+                                    LucideIcon::Info,
+                                    "Media info",
+                                    "I",
+                                    palette,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.active_menu = Some(ActiveMenu::Info);
+                                        if let Some(player) = &this.player {
+                                            let _ = player.refresh_tracks();
+                                        }
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(menu_row(
+                                    "menu-open-file",
+                                    LucideIcon::FolderOpen,
+                                    "Open file…",
+                                    "Ctrl+O",
+                                    palette,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.active_menu = None;
+                                        this.prompt_open_file(cx);
+                                    }),
+                                ))
+                                .child(menu_row(
+                                    "menu-settings",
+                                    LucideIcon::Settings,
+                                    "Settings",
+                                    "Ctrl+,",
+                                    palette,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.open_settings(cx);
+                                    }),
+                                ))
+                                .child(div().my_1().h(px(1.)).bg(palette.panel_border))
+                                .child(menu_row(
+                                    "menu-home",
+                                    LucideIcon::ArrowLeft,
+                                    "Back to home",
+                                    "",
+                                    palette,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.return_to_home(cx);
+                                    }),
+                                )),
+                        )
+                    })
+                    .when(menu == ActiveMenu::Info, |el| {
+                        el.child(
+                            v_flex()
+                                .gap_1()
                                 .child(info_row("Resolution", resolution, palette))
                                 .child(info_row("Renderer", backend_name.to_string(), palette))
                                 .child(info_row("Decoder", hwdec_name, palette))
-                                .child(info_row(
-                                    "Audio tracks",
-                                    audio_count.to_string(),
-                                    palette,
-                                ))
-                                .child(info_row(
-                                    "Subtitle tracks",
-                                    sub_count.to_string(),
-                                    palette,
-                                ))
+                                .child(info_row("Audio tracks", audio_count.to_string(), palette))
+                                .child(info_row("Subtitle tracks", sub_count.to_string(), palette))
                                 .child(info_row("libmpv API", mpv_ver, palette))
-                                .child(info_row("v-player", app_ver, palette)),
+                                .child(info_row("v-player", app_ver, palette))
+                                .child(
+                                    v_flex()
+                                        .pt_1p5()
+                                        .gap_0p5()
+                                        .child(section_label("Source", palette))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(palette.secondary_text)
+                                                .child(source_display),
+                                        ),
+                                ),
                         )
                     }),
             )
@@ -1171,6 +1536,10 @@ impl PlayerView {
                         .text_color(palette.text)
                         .hover(|s| s.bg(palette.downloaded.opacity(0.35)))
                         .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.updater.download_and_restart();
                             cx.notify();
@@ -1220,64 +1589,86 @@ impl PlayerView {
 
     fn render_start_screen(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = PlayerPalette::default();
+        let all_recent = self.store.recent().to_vec();
+        let has_files = all_recent.iter().any(|r| !r.is_stream);
+        let has_streams = all_recent.iter().any(|r| r.is_stream);
+        let show_filters = has_files && has_streams;
+        let filter = self.recent_filter;
+        let filtered_recent: Vec<RecentItem> = all_recent
+            .into_iter()
+            .filter(|r| match filter {
+                RecentFilter::All => true,
+                RecentFilter::Files => !r.is_stream,
+                RecentFilter::Streams => r.is_stream,
+            })
+            .collect();
         let version = env!("CARGO_PKG_VERSION");
-        let update_label = match &self.update_state {
-            UpdateState::Idle => format!("v{version} · Check for updates"),
-            UpdateState::Checking => format!("v{version} · Checking for updates…"),
-            UpdateState::UpToDate => format!("v{version} · Up to date"),
-            UpdateState::Available { version: next } => {
-                format!("Update available: v{next} (click to install)")
-            }
-            UpdateState::Downloading {
-                version: next,
-                progress,
-            } => format!("Downloading v{next} ({progress}%)…"),
-            UpdateState::ReadyToRestart { version: next } => format!("Installing v{next}…"),
-            UpdateState::Portable => format!("v{version} · Portable build"),
-            UpdateState::Error(msg) => format!("v{version} · Update error: {msg} (retry)"),
-        };
+        let now = now_unix_secs();
 
         v_flex()
+            .id("home-scroll")
             .size_full()
-            .items_center()
-            .justify_center()
+            .overflow_y_scroll()
             .bg(palette.window_bg)
             .px_8()
+            .py_10()
+            .items_center()
             .child(
                 v_flex()
                     .w_full()
-                    .max_w(px(600.))
-                    .gap_5()
+                    .max_w(px(680.))
+                    .gap_6()
                     .child(
                         v_flex()
                             .gap_2()
                             .child(
                                 h_flex()
                                     .items_center()
-                                    .gap_3()
+                                    .justify_between()
                                     .child(
-                                        div()
-                                            .size(px(40.))
-                                            .flex()
+                                        h_flex()
                                             .items_center()
-                                            .justify_center()
-                                            .rounded(px(10.))
-                                            .bg(palette.panel)
-                                            .border_1()
-                                            .border_color(palette.panel_border)
+                                            .gap_3()
                                             .child(
-                                                Icon::new(LucideIcon::Film)
-                                                    .size(px(20.))
-                                                    .text_color(palette.text),
+                                                div()
+                                                    .size(px(40.))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .rounded(px(10.))
+                                                    .bg(palette.panel)
+                                                    .border_1()
+                                                    .border_color(palette.panel_border)
+                                                    .child(
+                                                        Icon::new(LucideIcon::Film)
+                                                            .size(px(20.))
+                                                            .text_color(palette.text),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(24.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(palette.text)
+                                                    .child("v-player"),
                                             ),
                                     )
-                                    .child(
-                                        div()
-                                            .text_size(px(24.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(palette.text)
-                                            .child("v-player"),
-                                    ),
+                                    .when(self.current_source.is_some(), |row| {
+                                        row.child(
+                                            Button::new("resume-current")
+                                                .small()
+                                                .label("Back to playback")
+                                                .icon(
+                                                    Icon::new(LucideIcon::Play)
+                                                        .size(px(12.))
+                                                        .text_color(palette.text),
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.screen = AppScreen::Player;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
@@ -1307,79 +1698,268 @@ impl PlayerView {
                             ),
                     )
                     .child(
+                        v_flex()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(palette.text)
+                                                    .child("Recent"),
+                                            )
+                                            .when(show_filters, |row| {
+                                                row.child(filter_chip(
+                                                    "filter-all",
+                                                    "All",
+                                                    filter == RecentFilter::All,
+                                                    palette,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.recent_filter = RecentFilter::All;
+                                                        cx.notify();
+                                                    }),
+                                                ))
+                                                .child(filter_chip(
+                                                    "filter-files",
+                                                    "Files",
+                                                    filter == RecentFilter::Files,
+                                                    palette,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.recent_filter = RecentFilter::Files;
+                                                        cx.notify();
+                                                    }),
+                                                ))
+                                                .child(filter_chip(
+                                                    "filter-streams",
+                                                    "Streams",
+                                                    filter == RecentFilter::Streams,
+                                                    palette,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.recent_filter = RecentFilter::Streams;
+                                                        cx.notify();
+                                                    }),
+                                                ))
+                                            }),
+                                    )
+                                    .when(!self.store.recent().is_empty(), |row| {
+                                        row.child(
+                                            div()
+                                                .id("clear-recent-home")
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded(px(5.))
+                                                .cursor_pointer()
+                                                .text_size(px(12.))
+                                                .text_color(palette.secondary_text)
+                                                .hover(|s| {
+                                                    s.bg(palette.raised).text_color(palette.text)
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.store.clear_recent();
+                                                    cx.notify();
+                                                }))
+                                                .child("Clear"),
+                                        )
+                                    }),
+                            )
+                            .when(filtered_recent.is_empty(), |col| {
+                                col.child(
+                                    div()
+                                        .w_full()
+                                        .px_4()
+                                        .py_6()
+                                        .rounded(px(8.))
+                                        .bg(palette.panel.opacity(0.6))
+                                        .border_1()
+                                        .border_color(palette.panel_border)
+                                        .text_size(px(13.))
+                                        .text_color(palette.secondary_text)
+                                        .child("Recently played files and streams will appear here."),
+                                )
+                            })
+                            .children(filtered_recent.into_iter().map(|item| {
+                                let id = ElementId::Name(SharedString::from(format!(
+                                    "recent-{}",
+                                    item.source
+                                )));
+                                let rm_id = ElementId::Name(SharedString::from(format!(
+                                    "recent-rm-{}",
+                                    item.source
+                                )));
+                                let source_open = item.source.clone();
+                                let source_remove = item.source.clone();
+                                let subtitle = recent_subtitle(&item.source, item.is_stream);
+                                let progress_ratio = if item.duration_secs > 0.0 {
+                                    (item.position_secs / item.duration_secs).clamp(0.0, 1.0) as f32
+                                } else {
+                                    0.0
+                                };
+                                let time_label = if item.duration_secs > 0.0 {
+                                    format!(
+                                        "{} / {}",
+                                        format_time(item.position_secs),
+                                        format_time(item.duration_secs)
+                                    )
+                                } else if item.position_secs > 1.0 {
+                                    format_time(item.position_secs)
+                                } else if item.is_stream {
+                                    "Stream".to_string()
+                                } else {
+                                    "Ready".to_string()
+                                };
+                                let age_label = format_relative_time(now, item.last_played_unix);
+                                let icon = if item.is_stream {
+                                    LucideIcon::Globe
+                                } else {
+                                    LucideIcon::Film
+                                };
+
+                                h_flex()
+                                    .id(id)
+                                    .w_full()
+                                    .px_3()
+                                    .py_2p5()
+                                    .gap_3()
+                                    .rounded(px(8.))
+                                    .items_center()
+                                    .justify_between()
+                                    .bg(palette.panel)
+                                    .border_1()
+                                    .border_color(palette.panel_border)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(palette.raised))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_source(source_open.clone(), cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .size(px(32.))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(px(6.))
+                                            .bg(palette.window_bg)
+                                            .child(Icon::new(icon).size(px(15.)).text_color(
+                                                if item.is_stream {
+                                                    palette.downloaded
+                                                } else {
+                                                    palette.secondary_text
+                                                },
+                                            )),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_size(px(14.))
+                                                    .text_color(palette.text)
+                                                    .truncate()
+                                                    .child(item.title),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap_2()
+                                                    .items_center()
+                                                    .min_w_0()
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.))
+                                                            .text_color(palette.secondary_text)
+                                                            .truncate()
+                                                            .child(subtitle),
+                                                    )
+                                                    .when(!age_label.is_empty(), |r| {
+                                                        r.child(
+                                                            div()
+                                                                .text_size(px(11.))
+                                                                .text_color(palette.secondary_text)
+                                                                .flex_shrink_0()
+                                                                .child(format!("· {age_label}")),
+                                                        )
+                                                    }),
+                                            )
+                                            .when(progress_ratio > 0.01, |col| {
+                                                col.child(
+                                                    div()
+                                                        .w_full()
+                                                        .h(px(3.))
+                                                        .rounded_full()
+                                                        .bg(palette.track)
+                                                        .child(
+                                                            div()
+                                                                .h_full()
+                                                                .w(relative(progress_ratio))
+                                                                .rounded_full()
+                                                                .bg(palette.played),
+                                                        ),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .flex_shrink_0()
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.))
+                                                    .text_color(palette.secondary_text)
+                                                    .child(time_label),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(rm_id)
+                                                    .size(px(24.))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .rounded(px(5.))
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(palette.track))
+                                                    .tooltip(|window, cx| {
+                                                        Tooltip::new("Remove from recent")
+                                                            .build(window, cx)
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.store
+                                                                .remove_recent(&source_remove);
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                    .child(
+                                                        Icon::new(LucideIcon::X)
+                                                            .size(px(13.))
+                                                            .text_color(palette.secondary_text),
+                                                    ),
+                                            ),
+                                    )
+                            })),
+                    )
+                    .child(
                         h_flex()
                             .gap_4()
                             .flex_wrap()
                             .child(shortcut_hint("Space", "Play / Pause", palette))
-                            .child(shortcut_hint("← / →", "Seek 5s", palette))
+                            .child(shortcut_hint("← / →", "Seek", palette))
+                            .child(shortcut_hint("1", "1× speed", palette))
                             .child(shortcut_hint("F", "Fullscreen", palette))
-                            .child(shortcut_hint("M", "Mute", palette))
-                            .child(shortcut_hint("Scroll", "Volume", palette)),
+                            .child(shortcut_hint("Ctrl+,", "Settings", palette)),
                     )
-                    .when(!self.recent_items.is_empty(), |el| {
-                        el.child(
-                            v_flex()
-                                .mt_2()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(palette.secondary_text)
-                                        .child("Recent"),
-                                )
-                                .children(self.recent_items.iter().cloned().map(|item| {
-                                    let id = ElementId::Name(SharedString::from(format!(
-                                        "recent-{}",
-                                        item.source
-                                    )));
-                                    let source = item.source.clone();
-                                    h_flex()
-                                        .id(id)
-                                        .px_3()
-                                        .py_2()
-                                        .gap_3()
-                                        .rounded(px(6.))
-                                        .items_center()
-                                        .justify_between()
-                                        .bg(palette.panel)
-                                        .border_1()
-                                        .border_color(palette.panel_border)
-                                        .hover(|s| s.bg(palette.raised))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.open_source(source.clone(), cx);
-                                        }))
-                                        .child(
-                                            h_flex()
-                                                .gap_2p5()
-                                                .items_center()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .child(
-                                                    Icon::new(LucideIcon::Play)
-                                                        .size(px(14.))
-                                                        .text_color(palette.secondary_text),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_size(px(14.))
-                                                        .text_color(palette.text)
-                                                        .truncate()
-                                                        .child(item.title),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(12.))
-                                                .text_color(palette.secondary_text)
-                                                .child(format_time(item.position_secs)),
-                                        )
-                                })),
-                        )
-                    })
                     .child(
                         h_flex()
-                            .mt_2()
                             .pt_3()
                             .border_t_1()
                             .border_color(palette.panel_border)
@@ -1387,31 +1967,9 @@ impl PlayerView {
                             .justify_between()
                             .child(
                                 div()
-                                    .id("update-footer-btn")
-                                    .px_2()
-                                    .py_1()
-                                    .rounded(px(6.))
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
                                     .text_size(px(12.))
                                     .text_color(palette.secondary_text)
-                                    .hover(|s| s.bg(palette.panel).text_color(palette.text))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if matches!(this.update_state, UpdateState::Available { .. })
-                                        {
-                                            this.updater.download_and_restart();
-                                        } else {
-                                            this.updater.check_now();
-                                        }
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        Icon::new(LucideIcon::RefreshCw)
-                                            .size(px(12.))
-                                            .text_color(palette.secondary_text),
-                                    )
-                                    .child(update_label),
+                                    .child(format!("v-player v{version}")),
                             )
                             .child(
                                 div()
@@ -1423,6 +1981,295 @@ impl PlayerView {
                                         None => "Engine: libmpv missing",
                                     }),
                             ),
+                    ),
+            )
+    }
+
+    fn render_settings_page(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = PlayerPalette::default();
+        let settings = self.store.settings().clone();
+        let recent_count = self.store.recent().len();
+        let store_path = self.store.path().display().to_string();
+        let version = env!("CARGO_PKG_VERSION");
+        let confirm_clear = self.confirm_clear_history;
+
+        let update_status = match &self.update_state {
+            UpdateState::Idle => "Not checked yet".to_string(),
+            UpdateState::Checking => "Checking for updates…".to_string(),
+            UpdateState::UpToDate => "You are on the latest version.".to_string(),
+            UpdateState::Available { version: next } => format!("Update v{next} is available."),
+            UpdateState::Downloading {
+                version: next,
+                progress,
+            } => format!("Downloading v{next} ({progress}%)…"),
+            UpdateState::ReadyToRestart { version: next } => {
+                format!("Restarting to install v{next}…")
+            }
+            UpdateState::Portable => "Portable build (auto-update unavailable).".to_string(),
+            UpdateState::Error(msg) => format!("Update check failed: {msg}"),
+        };
+        let update_btn_label = if matches!(self.update_state, UpdateState::Available { .. }) {
+            "Install & restart"
+        } else {
+            "Check for updates"
+        };
+        let backend_label = match self.backend {
+            Some(SurfaceBackend::D3d11) => "Direct3D 11",
+            Some(SurfaceBackend::Software) => "Software (CPU)",
+            None => "Not loaded",
+        };
+        let api_label = match self.api_version {
+            Some((maj, min)) => format!("libmpv API {maj}.{min}"),
+            None => "libmpv missing".to_string(),
+        };
+
+        v_flex()
+            .id("settings-scroll")
+            .size_full()
+            .overflow_y_scroll()
+            .bg(palette.window_bg)
+            .px_8()
+            .py_8()
+            .items_center()
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(640.))
+                    .gap_6()
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(22.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette.text)
+                                    .child("Settings"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .text_color(palette.secondary_text)
+                                    .child("Preferences are saved automatically."),
+                            ),
+                    )
+                    // Playback
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .child(settings_section_title("Playback", palette))
+                            .child(settings_row(
+                                "Resume where you left off",
+                                "Continue videos and streams from the last saved position.",
+                                palette,
+                                Switch::new("opt-remember-pos")
+                                    .checked(settings.remember_position)
+                                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                        let next = *checked;
+                                        this.update_settings(|s| s.remember_position = next, cx);
+                                    })),
+                            ))
+                            .child(settings_row(
+                                "Hardware decoding",
+                                "Use safe GPU acceleration (auto-safe) with software fallback.",
+                                palette,
+                                Switch::new("opt-hwdec")
+                                    .checked(settings.hwdec_enabled)
+                                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                        let next = *checked;
+                                        if let Some(player) = &this.player {
+                                            let _ = player.set_hwdec(next);
+                                        }
+                                        this.update_settings(|s| s.hwdec_enabled = next, cx);
+                                    })),
+                            ))
+                            .child(settings_row(
+                                "Default playback speed",
+                                "Speed applied when opening a new file or stream.",
+                                palette,
+                                h_flex().gap_1().flex_wrap().children(
+                                    DEFAULT_SPEED_PRESETS.into_iter().map(|preset| {
+                                        let active = (settings.default_speed - preset).abs() < 0.01;
+                                        div()
+                                            .id(ElementId::Name(SharedString::from(format!(
+                                                "def-speed-{preset}"
+                                            ))))
+                                            .px_2()
+                                            .py_1()
+                                            .rounded(px(6.))
+                                            .cursor_pointer()
+                                            .text_size(px(12.))
+                                            .bg(if active {
+                                                palette.downloaded.opacity(0.28)
+                                            } else {
+                                                palette.raised
+                                            })
+                                            .text_color(if active {
+                                                palette.played
+                                            } else {
+                                                palette.text
+                                            })
+                                            .hover(|s| s.bg(palette.track))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.update_settings(
+                                                    |s| s.default_speed = preset,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(format_speed(preset))
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                "Keyboard seek step",
+                                "Seconds jumped when pressing Left or Right arrow.",
+                                palette,
+                                h_flex().gap_1().children(SEEK_STEP_PRESETS.into_iter().map(
+                                    |step| {
+                                        let active = (settings.seek_step_secs - step).abs() < 0.1;
+                                        div()
+                                            .id(ElementId::Name(SharedString::from(format!(
+                                                "seek-step-{step}"
+                                            ))))
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded(px(6.))
+                                            .cursor_pointer()
+                                            .text_size(px(12.))
+                                            .bg(if active {
+                                                palette.downloaded.opacity(0.28)
+                                            } else {
+                                                palette.raised
+                                            })
+                                            .text_color(if active {
+                                                palette.played
+                                            } else {
+                                                palette.text
+                                            })
+                                            .hover(|s| s.bg(palette.track))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.update_settings(
+                                                    |s| s.seek_step_secs = step,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(format!("{}s", step.round() as i32))
+                                    },
+                                )),
+                            )),
+                    )
+                    // Subtitles
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .pt_4()
+                            .border_t_1()
+                            .border_color(palette.panel_border)
+                            .child(settings_section_title("Subtitles", palette))
+                            .child(settings_row(
+                                "Auto-load matching subtitles",
+                                "Automatically load .srt, .ass, or .vtt files beside local videos.",
+                                palette,
+                                Switch::new("opt-auto-subs")
+                                    .checked(settings.auto_load_subtitles)
+                                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                        let next = *checked;
+                                        if let Some(player) = &this.player {
+                                            let _ = player.set_auto_load_subtitles(next);
+                                        }
+                                        this.update_settings(|s| s.auto_load_subtitles = next, cx);
+                                    })),
+                            )),
+                    )
+                    // History & Storage
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .pt_4()
+                            .border_t_1()
+                            .border_color(palette.panel_border)
+                            .child(settings_section_title("History & storage", palette))
+                            .child(settings_row(
+                                "Recent files & streams",
+                                format!("{recent_count} saved item(s) · {store_path}"),
+                                palette,
+                                if confirm_clear {
+                                    h_flex()
+                                        .gap_1p5()
+                                        .child(
+                                            Button::new("cancel-clear-history")
+                                                .small()
+                                                .label("Cancel")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.confirm_clear_history = false;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("confirm-clear-history")
+                                                .small()
+                                                .danger()
+                                                .label("Clear all")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.store.clear_recent();
+                                                    this.confirm_clear_history = false;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .into_any_element()
+                                } else {
+                                    Button::new("ask-clear-history")
+                                        .small()
+                                        .disabled(recent_count == 0)
+                                        .label("Clear history")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.confirm_clear_history = true;
+                                            cx.notify();
+                                        }))
+                                        .into_any_element()
+                                },
+                            )),
+                    )
+                    // Updates & About
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .pt_4()
+                            .border_t_1()
+                            .border_color(palette.panel_border)
+                            .child(settings_section_title("Updates & about", palette))
+                            .child(settings_row(
+                                "Check for updates automatically",
+                                "Silently check GitHub Releases 2 seconds after launch.",
+                                palette,
+                                Switch::new("opt-auto-updates")
+                                    .checked(settings.auto_check_updates)
+                                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                        let next = *checked;
+                                        this.update_settings(|s| s.auto_check_updates = next, cx);
+                                    })),
+                            ))
+                            .child(settings_row(
+                                format!("v-player v{version}"),
+                                update_status,
+                                palette,
+                                Button::new("settings-check-update")
+                                    .small()
+                                    .label(update_btn_label)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if matches!(
+                                            this.update_state,
+                                            UpdateState::Available { .. }
+                                        ) {
+                                            this.updater.download_and_restart();
+                                        } else {
+                                            this.updater.check_now();
+                                        }
+                                        cx.notify();
+                                    })),
+                            ))
+                            .child(info_row("Renderer", backend_label.to_string(), palette))
+                            .child(info_row("Engine", api_label, palette)),
                     ),
             )
     }
@@ -1459,23 +2306,26 @@ impl PlayerView {
         } else {
             None
         };
+        let sub_active = self
+            .tracks
+            .iter()
+            .any(|t| t.kind == TrackKind::Subtitle && t.selected);
+        let speed_modified = (self.speed - 1.0).abs() >= 0.01;
         let bounds_cell = self.seek_bar_bounds.clone();
 
-        // Floating rounded capsule inspired by IINA / mpv OSC, keeping the picture unobstructed.
+        // VLC-inspired floating capsule: crisp seek bar on top, uncluttered transport below.
         div().w_full().flex().justify_center().px_6().pb_5().child(
             v_flex()
                 .id("controls-capsule")
                 .w_full()
-                .max_w(px(960.))
+                .max_w(px(900.))
                 .px_4()
-                .py_3()
-                .gap_2p5()
+                .py_2p5()
+                .gap_2()
                 .rounded(px(14.))
                 .bg(palette.panel.opacity(0.92))
                 .border_1()
                 .border_color(palette.panel_border)
-                // Block pointer hits from leaking through the overlay capsule
-                // to the sibling `video-stage` painted behind it.
                 .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                     cx.stop_propagation();
@@ -1487,7 +2337,7 @@ impl PlayerView {
                         .gap_3()
                         .child(
                             div()
-                                .w(px(52.))
+                                .w(px(48.))
                                 .text_size(px(12.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette.text)
@@ -1588,7 +2438,7 @@ impl PlayerView {
                         )
                         .child(
                             div()
-                                .w(px(52.))
+                                .w(px(48.))
                                 .text_size(px(12.))
                                 .text_color(palette.secondary_text)
                                 .flex()
@@ -1602,60 +2452,15 @@ impl PlayerView {
                         .items_center()
                         .justify_between()
                         .gap_3()
-                        .child(
-                            h_flex()
-                                .flex_1()
-                                .items_center()
-                                .gap_2()
-                                .child(self.icon_button(
-                                    "mute-btn",
-                                    vol_icon,
-                                    "Mute / Unmute (M)",
-                                    self.muted,
-                                    |this, _, cx| {
-                                        let next = !this.muted;
-                                        this.muted = next;
-                                        if let Some(player) = &this.player {
-                                            let _ = player.set_muted(next);
-                                        }
-                                        cx.notify();
-                                    },
-                                    cx,
-                                ))
-                                .child(div().w(px(96.)).child(Slider::new(&self.volume_slider)))
-                                .child(
-                                    div()
-                                        .w(px(40.))
-                                        .text_size(px(12.))
-                                        .text_color(palette.secondary_text)
-                                        .child(if self.muted {
-                                            "0%".to_string()
-                                        } else {
-                                            format!("{}%", self.volume.round() as i32)
-                                        }),
-                                ),
-                        )
+                        // Left: transport + volume (VLC order)
                         .child(
                             h_flex()
                                 .items_center()
-                                .gap_2()
-                                .child(self.icon_button(
-                                    "skip-back-btn",
-                                    LucideIcon::SkipBack,
-                                    "Back 10s (Shift+←)",
-                                    false,
-                                    |this, _, cx| {
-                                        if let Some(player) = &this.player {
-                                            let _ = player.seek_relative(-10.0);
-                                        }
-                                        cx.notify();
-                                    },
-                                    cx,
-                                ))
+                                .gap_1p5()
                                 .child(
                                     div()
                                         .id("play-pause-btn")
-                                        .size(px(42.))
+                                        .size(px(38.))
                                         .flex()
                                         .items_center()
                                         .justify_center()
@@ -1669,37 +2474,62 @@ impl PlayerView {
                                         })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             cx.stop_propagation();
-                                            this.toggle_pause(cx);
+                                            this.toggle_pause(true, cx);
                                         }))
                                         .child(
                                             Icon::new(play_icon)
-                                                .size(px(19.))
+                                                .size(px(17.))
                                                 .text_color(palette.play_button_fg),
                                         ),
                                 )
+                                .child(self.icon_button(
+                                    "skip-back-btn",
+                                    LucideIcon::SkipBack,
+                                    "Back 10s (Shift+←)",
+                                    false,
+                                    |this, _, cx| {
+                                        this.seek_by(-10.0, cx);
+                                    },
+                                    cx,
+                                ))
                                 .child(self.icon_button(
                                     "skip-forward-btn",
                                     LucideIcon::SkipForward,
                                     "Forward 10s (Shift+→)",
                                     false,
                                     |this, _, cx| {
+                                        this.seek_by(10.0, cx);
+                                    },
+                                    cx,
+                                ))
+                                .child(div().w(px(1.)).h(px(18.)).mx_1().bg(palette.panel_border))
+                                .child(self.icon_button(
+                                    "mute-btn",
+                                    vol_icon,
+                                    "Mute / Unmute (M)",
+                                    self.muted,
+                                    |this, _, cx| {
+                                        let next = !this.muted;
+                                        this.muted = next;
                                         if let Some(player) = &this.player {
-                                            let _ = player.seek_relative(10.0);
+                                            let _ = player.set_muted(next);
                                         }
+                                        this.store.settings_mut().muted = next;
+                                        let _ = this.store.save();
                                         cx.notify();
                                     },
                                     cx,
-                                )),
+                                ))
+                                .child(div().w(px(88.)).child(Slider::new(&self.volume_slider))),
                         )
+                        // Right: speed popover, subtitles popover, audio popover, more, fullscreen
                         .child(
                             h_flex()
-                                .flex_1()
                                 .items_center()
-                                .justify_end()
-                                .gap_1p5()
+                                .gap_1()
                                 .child(
                                     div()
-                                        .id("speed-cycle-btn")
+                                        .id("speed-menu-btn")
                                         .h(px(30.))
                                         .px_2()
                                         .flex()
@@ -1708,48 +2538,77 @@ impl PlayerView {
                                         .rounded(px(7.))
                                         .cursor_pointer()
                                         .text_size(px(12.))
-                                        .text_color(palette.text.opacity(0.9))
+                                        .font_weight(if speed_modified {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .when(
+                                            self.active_menu == Some(ActiveMenu::Speed)
+                                                || speed_modified,
+                                            |s| s.bg(palette.downloaded.opacity(0.22)),
+                                        )
+                                        .text_color(if speed_modified {
+                                            palette.downloaded
+                                        } else {
+                                            palette.text.opacity(0.92)
+                                        })
                                         .hover(|s| s.bg(palette.raised))
                                         .tooltip(|window, cx| {
-                                            Tooltip::new("Playback speed ([ / ])").build(window, cx)
+                                            Tooltip::new("Playback speed (1 resets to 1×)")
+                                                .build(window, cx)
                                         })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             cx.stop_propagation();
-                                            this.step_speed(1, cx);
+                                            this.toggle_menu(ActiveMenu::Speed, cx);
                                         }))
                                         .child(format_speed(self.speed)),
                                 )
-                                .child(pill_button(
-                                    "audio-panel-btn",
+                                .child(
+                                    div()
+                                        .relative()
+                                        .child(self.icon_button(
+                                            "subtitles-menu-btn",
+                                            LucideIcon::Captions,
+                                            "Subtitles (S / C)",
+                                            self.active_menu == Some(ActiveMenu::Subtitles),
+                                            |this, _, cx| {
+                                                this.toggle_menu(ActiveMenu::Subtitles, cx);
+                                            },
+                                            cx,
+                                        ))
+                                        .when(sub_active, |el| {
+                                            el.child(
+                                                div()
+                                                    .absolute()
+                                                    .bottom(px(4.))
+                                                    .left(px(15.))
+                                                    .size(px(4.))
+                                                    .rounded_full()
+                                                    .bg(palette.downloaded),
+                                            )
+                                        }),
+                                )
+                                .child(self.icon_button(
+                                    "audio-menu-btn",
                                     LucideIcon::Languages,
-                                    "Audio",
-                                    "Audio & Speed (A)",
-                                    self.active_panel == Some(SidePanel::Audio),
-                                    palette,
-                                    cx.listener(|this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.toggle_panel(SidePanel::Audio, cx);
-                                    }),
-                                ))
-                                .child(pill_button(
-                                    "subtitles-panel-btn",
-                                    LucideIcon::Captions,
-                                    "Subs",
-                                    "Subtitles (S / C)",
-                                    self.active_panel == Some(SidePanel::Subtitles),
-                                    palette,
-                                    cx.listener(|this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.toggle_panel(SidePanel::Subtitles, cx);
-                                    }),
+                                    "Audio tracks (A)",
+                                    self.active_menu == Some(ActiveMenu::Audio),
+                                    |this, _, cx| {
+                                        this.toggle_menu(ActiveMenu::Audio, cx);
+                                    },
+                                    cx,
                                 ))
                                 .child(self.icon_button(
-                                    "info-panel-btn",
-                                    LucideIcon::Info,
-                                    "Stream info (I)",
-                                    self.active_panel == Some(SidePanel::Info),
+                                    "more-menu-btn",
+                                    LucideIcon::Ellipsis,
+                                    "More options",
+                                    matches!(
+                                        self.active_menu,
+                                        Some(ActiveMenu::More | ActiveMenu::Info)
+                                    ),
                                     |this, _, cx| {
-                                        this.toggle_panel(SidePanel::Info, cx);
+                                        this.toggle_menu(ActiveMenu::More, cx);
                                     },
                                     cx,
                                 ))
@@ -1776,6 +2635,14 @@ impl Focusable for PlayerView {
     }
 }
 
+impl Drop for PlayerView {
+    fn drop(&mut self) {
+        if self.current_source.is_some() {
+            self.persist_current_progress();
+        }
+    }
+}
+
 impl Render for PlayerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         for old in self.retired_frames.drain(..) {
@@ -1783,10 +2650,15 @@ impl Render for PlayerView {
         }
         self.sync_surface_size(window.bounds());
         let palette = PlayerPalette::default();
-        let title = self
-            .title
-            .clone()
-            .unwrap_or_else(|| SharedString::from("v-player"));
+        let screen = self.screen;
+        let title = match screen {
+            AppScreen::Settings => SharedString::from("Settings"),
+            AppScreen::Player => self
+                .title
+                .clone()
+                .unwrap_or_else(|| SharedString::from("v-player")),
+            AppScreen::Home => SharedString::from("v-player"),
+        };
         let update_pill = self.render_update_pill(cx);
 
         v_flex()
@@ -1802,14 +2674,16 @@ impl Render for PlayerView {
             .on_action(cx.listener(Self::on_volume_down))
             .on_action(cx.listener(Self::on_speed_down))
             .on_action(cx.listener(Self::on_speed_up))
+            .on_action(cx.listener(Self::on_speed_reset))
             .on_action(cx.listener(Self::on_toggle_mute))
             .on_action(cx.listener(Self::on_toggle_fullscreen))
-            .on_action(cx.listener(Self::on_exit_fullscreen))
+            .on_action(cx.listener(Self::on_handle_escape))
             .on_action(cx.listener(Self::on_open_file))
             .on_action(cx.listener(Self::on_focus_url))
-            .on_action(cx.listener(Self::on_toggle_audio_panel))
-            .on_action(cx.listener(Self::on_toggle_subtitles_panel))
-            .on_action(cx.listener(Self::on_toggle_info_panel))
+            .on_action(cx.listener(Self::on_open_settings))
+            .on_action(cx.listener(Self::on_toggle_audio_menu))
+            .on_action(cx.listener(Self::on_toggle_subtitles_menu))
+            .on_action(cx.listener(Self::on_toggle_info_menu))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 if let Some(first) = paths.paths().first() {
                     this.open_source(first.to_string_lossy().into_owned(), cx);
@@ -1817,7 +2691,7 @@ impl Render for PlayerView {
             }))
             .on_mouse_move(cx.listener(|this, _, _, cx| {
                 this.last_pointer_move = Instant::now();
-                if !this.controls_visible {
+                if this.screen == AppScreen::Player && !this.controls_visible {
                     this.controls_visible = true;
                     cx.notify();
                 }
@@ -1833,93 +2707,81 @@ impl Render for PlayerView {
             )
             .size_full()
             .bg(palette.video_surround)
-            .when(!window.is_fullscreen(), |el| {
-                el.child(
-                    TitleBar::new().bg(palette.title_bar).child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .pr_2()
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .items_center()
-                                    .min_w_0()
-                                    .when(self.has_media, |row| {
-                                        row.child(
-                                            div()
-                                                .id("back-to-start")
-                                                .size(px(24.))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .rounded(px(5.))
-                                                .cursor_pointer()
-                                                .hover(|s| s.bg(palette.raised))
-                                                .tooltip(|window, cx| {
-                                                    Tooltip::new("Back to library")
-                                                        .build(window, cx)
-                                                })
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.return_to_start(cx);
-                                                }))
-                                                .child(
-                                                    Icon::new(LucideIcon::ArrowLeft)
-                                                        .size(px(14.))
-                                                        .text_color(palette.text),
-                                                ),
-                                        )
-                                    })
-                                    .child(
-                                        Icon::new(LucideIcon::Film)
+            .when(
+                !window.is_fullscreen() || screen != AppScreen::Player,
+                |el| {
+                    el.child(
+                        TitleBar::new().bg(palette.title_bar).child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .pr_2()
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .min_w_0()
+                                        .when(screen == AppScreen::Player, |row| {
+                                            row.child(titlebar_icon_button(
+                                                "back-to-home",
+                                                LucideIcon::ArrowLeft,
+                                                "Back to home",
+                                                palette,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.return_to_home(cx);
+                                                }),
+                                            ))
+                                        })
+                                        .when(screen == AppScreen::Settings, |row| {
+                                            row.child(titlebar_icon_button(
+                                                "settings-back",
+                                                LucideIcon::ArrowLeft,
+                                                "Back",
+                                                palette,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.close_settings(cx);
+                                                }),
+                                            ))
+                                        })
+                                        .child(
+                                            Icon::new(if screen == AppScreen::Settings {
+                                                LucideIcon::Settings
+                                            } else {
+                                                LucideIcon::Film
+                                            })
                                             .size(px(14.))
                                             .text_color(palette.secondary_text),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(12.))
-                                            .text_color(palette.text)
-                                            .truncate()
-                                            .child(title),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .items_center()
-                                    .when(self.has_media, |row| {
-                                        row.child(
-                                            div()
-                                                .id("open-file-titlebar")
-                                                .h(px(22.))
-                                                .px_2()
-                                                .flex()
-                                                .items_center()
-                                                .gap_1p5()
-                                                .rounded(px(5.))
-                                                .cursor_pointer()
-                                                .text_size(px(11.))
-                                                .text_color(palette.secondary_text)
-                                                .hover(|s| {
-                                                    s.bg(palette.raised).text_color(palette.text)
-                                                })
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.prompt_open_file(cx);
-                                                }))
-                                                .child(
-                                                    Icon::new(LucideIcon::FolderOpen)
-                                                        .size(px(12.))
-                                                        .text_color(palette.secondary_text),
-                                                )
-                                                .child("Open"),
                                         )
-                                    })
-                                    .when_some(update_pill, |bar, pill| bar.child(pill)),
-                            ),
-                    ),
-                )
-            })
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .text_color(palette.text)
+                                                .truncate()
+                                                .child(title),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .when_some(update_pill, |bar, pill| bar.child(pill))
+                                        .when(screen != AppScreen::Settings, |bar| {
+                                            bar.child(titlebar_icon_button(
+                                                "open-settings-titlebar",
+                                                LucideIcon::Settings,
+                                                "Settings (Ctrl+,)",
+                                                palette,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.open_settings(cx);
+                                                }),
+                                            ))
+                                        }),
+                                ),
+                        ),
+                    )
+                },
+            )
             .when_some(self.error_message.clone(), |el, msg| {
                 el.child(
                     h_flex()
@@ -1973,26 +2835,18 @@ impl Render for PlayerView {
                 )
             })
             .child(
-                // `min_h_0().overflow_hidden()` keeps the flex video slot from
-                // pushing controls below the bottom edge of the window. The side
-                // panel sits beside the video so nothing hides the picture.
-                h_flex()
+                div()
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    .relative()
                     .overflow_hidden()
                     .bg(palette.video_surround)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .relative()
-                            .overflow_hidden()
-                            .bg(palette.video_surround)
-                            .child(if !self.has_media {
-                                self.render_start_screen(cx).into_any_element()
-                            } else if let Some(frame) = self.current_frame.clone() {
+                    .child(match screen {
+                        AppScreen::Home => self.render_start_screen(cx).into_any_element(),
+                        AppScreen::Settings => self.render_settings_page(cx).into_any_element(),
+                        AppScreen::Player => {
+                            if let Some(frame) = self.current_frame.clone() {
                                 div()
                                     .id("video-stage")
                                     .size_full()
@@ -2003,13 +2857,16 @@ impl Render for PlayerView {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, ev: &MouseDownEvent, window, cx| {
-                                            if ev.click_count >= 2 {
+                                            if this.active_menu.is_some() {
+                                                this.active_menu = None;
+                                                cx.notify();
+                                            } else if ev.click_count >= 2 {
                                                 window.toggle_fullscreen();
                                                 this.last_pointer_move = Instant::now();
                                                 this.controls_visible = true;
                                                 cx.notify();
                                             } else {
-                                                this.toggle_pause(cx);
+                                                this.toggle_pause(false, cx);
                                             }
                                         }),
                                     )
@@ -2047,82 +2904,207 @@ impl Render for PlayerView {
                                             .child("Loading video…"),
                                     )
                                     .into_any_element()
-                            })
-                            .when_some(
-                                self.hud_message.as_ref().map(|(m, _)| m.clone()),
-                                |el, msg| {
-                                    el.child(
-                                        div()
-                                            .absolute()
-                                            .top_4()
-                                            .left_0()
-                                            .right_0()
-                                            .flex()
-                                            .justify_center()
-                                            .child(
-                                                div()
-                                                    .px_3()
-                                                    .py_1p5()
-                                                    .rounded(px(8.))
-                                                    .bg(palette.panel.opacity(0.9))
-                                                    .border_1()
-                                                    .border_color(palette.panel_border)
-                                                    .text_size(px(12.))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(palette.text)
-                                                    .child(msg),
-                                            ),
-                                    )
-                                },
-                            )
-                            .when(self.has_media && self.controls_visible, |el| {
+                            }
+                        }
+                    })
+                    .when(screen == AppScreen::Player, |el| {
+                        el.when_some(
+                            self.hud.as_ref().map(|h| (h.icon, h.label.clone())),
+                            |el, (icon, msg)| {
+                                // VLC-style top-right OSD overlay so keyboard feedback
+                                // never pops open the control bar or covers subtitles.
                                 el.child(
                                     div()
                                         .absolute()
-                                        .left_0()
-                                        .right_0()
-                                        .bottom_0()
-                                        .child(self.render_controls(window, cx)),
+                                        .top_5()
+                                        .right_6()
+                                        .px_3p5()
+                                        .py_2()
+                                        .rounded(px(10.))
+                                        .bg(palette.video_surround.opacity(0.78))
+                                        .border_1()
+                                        .border_color(palette.panel_border.opacity(0.8))
+                                        .flex()
+                                        .items_center()
+                                        .gap_2p5()
+                                        .child(
+                                            Icon::new(icon)
+                                                .size(px(18.))
+                                                .text_color(palette.played),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(14.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(palette.played)
+                                                .child(msg),
+                                        ),
                                 )
-                            }),
-                    )
-                    .when_some(
-                        self.active_panel.filter(|_| self.has_media),
-                        |row, panel| row.child(self.render_side_panel(panel, cx)),
-                    ),
+                            },
+                        )
+                        .when_some(self.active_menu, |el, menu| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .right_6()
+                                    .bottom(px(108.))
+                                    .child(self.render_popover_menu(menu, cx)),
+                            )
+                        })
+                        .when(self.controls_visible, |el| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .right_0()
+                                    .bottom_0()
+                                    .child(self.render_controls(window, cx)),
+                            )
+                        })
+                    }),
             )
     }
 }
 
-fn pill_button(
+/// Title-bar button that prevents `TitleBar`'s window-move drag from swallowing clicks.
+fn titlebar_icon_button(
+    id: &'static str,
+    icon: LucideIcon,
+    tooltip_text: &'static str,
+    palette: PlayerPalette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .size(px(24.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(5.))
+        .cursor_pointer()
+        .hover(|s| s.bg(palette.raised))
+        .active(|s| s.bg(palette.track))
+        .tooltip(move |window, cx| Tooltip::new(tooltip_text).build(window, cx))
+        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+            window.prevent_default();
+            cx.stop_propagation();
+        })
+        .on_click(move |ev, window, cx| {
+            cx.stop_propagation();
+            on_click(ev, window, cx);
+        })
+        .child(Icon::new(icon).size(px(14.)).text_color(palette.text))
+}
+
+fn filter_chip(
+    id: &'static str,
+    label: &'static str,
+    active: bool,
+    palette: PlayerPalette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .px_2()
+        .py_0p5()
+        .rounded(px(5.))
+        .cursor_pointer()
+        .text_size(px(11.))
+        .bg(if active {
+            palette.raised
+        } else {
+            gpui_kit::transparent_black()
+        })
+        .text_color(if active {
+            palette.played
+        } else {
+            palette.secondary_text
+        })
+        .hover(|s| s.text_color(palette.text))
+        .on_click(on_click)
+        .child(label)
+}
+
+fn menu_row(
     id: &'static str,
     icon: LucideIcon,
     label: &'static str,
-    tooltip_text: &'static str,
-    active: bool,
+    shortcut: &'static str,
     palette: PlayerPalette,
-    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    let fg = if active {
-        palette.downloaded
-    } else {
-        palette.text.opacity(0.92)
-    };
     h_flex()
         .id(id)
-        .h(px(30.))
-        .px_2()
-        .gap_1p5()
-        .items_center()
-        .rounded(px(7.))
+        .w_full()
+        .px_2p5()
+        .py_1p5()
+        .rounded(px(6.))
         .cursor_pointer()
-        .flex_shrink_0()
-        .when(active, |s| s.bg(palette.downloaded.opacity(0.22)))
+        .items_center()
+        .justify_between()
         .hover(|s| s.bg(palette.raised))
-        .tooltip(move |window, cx| Tooltip::new(tooltip_text).build(window, cx))
         .on_click(on_click)
-        .child(Icon::new(icon).size(px(15.)).text_color(fg))
-        .child(div().text_size(px(12.)).text_color(fg).child(label))
+        .child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(Icon::new(icon).size(px(14.)).text_color(palette.text))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(palette.text)
+                        .child(label),
+                ),
+        )
+        .when(!shortcut.is_empty(), |row| {
+            row.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(palette.secondary_text)
+                    .child(shortcut),
+            )
+        })
+}
+
+fn settings_section_title(text: &'static str, palette: PlayerPalette) -> impl IntoElement {
+    div()
+        .text_size(px(12.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(palette.secondary_text)
+        .child(text)
+}
+
+fn settings_row(
+    title: impl Into<SharedString>,
+    description: impl Into<SharedString>,
+    palette: PlayerPalette,
+    control: impl IntoElement,
+) -> impl IntoElement {
+    h_flex()
+        .w_full()
+        .py_2()
+        .gap_4()
+        .items_center()
+        .justify_between()
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .text_color(palette.text)
+                        .child(title.into()),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(palette.secondary_text)
+                        .child(description.into()),
+                ),
+        )
+        .child(control)
 }
 
 fn info_row(label: &'static str, value: String, palette: PlayerPalette) -> impl IntoElement {
@@ -2147,40 +3129,6 @@ fn info_row(label: &'static str, value: String, palette: PlayerPalette) -> impl 
         )
 }
 
-fn panel_tab(
-    id: &'static str,
-    label: &'static str,
-    active: bool,
-    palette: PlayerPalette,
-    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .px_2p5()
-        .py_1()
-        .rounded(px(6.))
-        .cursor_pointer()
-        .text_size(px(13.))
-        .font_weight(if active {
-            FontWeight::MEDIUM
-        } else {
-            FontWeight::NORMAL
-        })
-        .bg(if active {
-            palette.raised
-        } else {
-            gpui_kit::transparent_black()
-        })
-        .text_color(if active {
-            palette.played
-        } else {
-            palette.secondary_text
-        })
-        .hover(|s| s.text_color(palette.text))
-        .on_click(on_click)
-        .child(label)
-}
-
 fn section_label(text: &'static str, palette: PlayerPalette) -> impl IntoElement {
     div()
         .text_size(px(11.))
@@ -2195,13 +3143,13 @@ fn track_row(
     detail: String,
     selected: bool,
     palette: PlayerPalette,
-    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     h_flex()
         .id(id)
         .w_full()
         .px_2p5()
-        .py_2()
+        .py_1p5()
         .gap_2()
         .rounded(px(6.))
         .cursor_pointer()
@@ -2253,9 +3201,9 @@ fn delay_controls(
     label: &'static str,
     delay_secs: f64,
     palette: PlayerPalette,
-    on_minus: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
-    on_reset: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
-    on_plus: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+    on_minus: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_reset: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_plus: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let ms = (delay_secs * 1000.0).round() as i64;
     let ms_text = if ms == 0 {
@@ -2327,6 +3275,56 @@ fn delay_controls(
         )
 }
 
+fn display_title_for_source(source: &str) -> String {
+    if is_stream_url(source) {
+        let stripped = source
+            .split_once("://")
+            .map(|(_, rest)| rest)
+            .unwrap_or(source);
+        let without_query = stripped.split('?').next().unwrap_or(stripped);
+        let last_seg = without_query.rsplit('/').next().unwrap_or(without_query);
+        if !last_seg.is_empty() && !last_seg.contains(':') && last_seg.len() <= 80 {
+            return last_seg.to_string();
+        }
+        return source.to_string();
+    }
+    std::path::Path::new(source)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| source.to_string())
+}
+
+fn recent_subtitle(source: &str, is_stream: bool) -> String {
+    if is_stream {
+        let rest = source.split_once("://").map(|(_, r)| r).unwrap_or(source);
+        let host = rest.split('/').next().unwrap_or(rest);
+        host.to_string()
+    } else {
+        std::path::Path::new(source)
+            .parent()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default()
+    }
+}
+
+fn format_relative_time(now_unix: u64, then_unix: u64) -> String {
+    if then_unix == 0 || now_unix < then_unix {
+        return String::new();
+    }
+    let delta = now_unix - then_unix;
+    if delta < 60 {
+        "Just now".to_string()
+    } else if delta < 3600 {
+        format!("{}m ago", delta / 60)
+    } else if delta < 86_400 {
+        format!("{}h ago", delta / 3600)
+    } else if delta < 172_800 {
+        "Yesterday".to_string()
+    } else {
+        format!("{}d ago", delta / 86_400)
+    }
+}
+
 fn format_track_label(track: &TrackInfo, fallback: &str) -> String {
     if let Some(title) = &track.title {
         title.clone()
@@ -2357,7 +3355,9 @@ fn format_speed(speed: f64) -> String {
     if (speed.fract()).abs() < 0.01 {
         format!("{}×", speed.round() as i32)
     } else {
-        format!("{speed:.2}×").replace(".50×", ".5×")
+        let s = format!("{speed:.2}");
+        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+        format!("{trimmed}×")
     }
 }
 
