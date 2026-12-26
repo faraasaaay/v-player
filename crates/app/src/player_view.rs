@@ -2255,6 +2255,12 @@ impl PlayerView {
                                 palette,
                                 Button::new("settings-check-update")
                                     .small()
+                                    .disabled(matches!(
+                                        self.update_state,
+                                        UpdateState::Checking
+                                            | UpdateState::Downloading { .. }
+                                            | UpdateState::ReadyToRestart { .. }
+                                    ))
                                     .label(update_btn_label)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if matches!(

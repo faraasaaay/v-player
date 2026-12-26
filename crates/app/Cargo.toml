@@ -24,4 +24,7 @@ v-player-store.workspace = true
 v-player-surface.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
+semver.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 velopack.workspace = true
