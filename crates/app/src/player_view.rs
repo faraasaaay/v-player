@@ -111,6 +111,7 @@ struct HudOverlay {
 const SPEED_PRESETS: [f64; 9] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0];
 const DEFAULT_SPEED_PRESETS: [f64; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
 const SEEK_STEP_PRESETS: [f64; 4] = [5.0, 10.0, 15.0, 30.0];
+const MAX_STREAM_RETRIES: u32 = 3;
 
 pub struct PlayerView {
     store: Store,
@@ -124,10 +125,24 @@ pub struct PlayerView {
     hwdec_active: Option<String>,
     api_version: Option<(u16, u16)>,
     error_message: Option<SharedString>,
+    error_retryable: bool,
 
     current_source: Option<String>,
+    is_stream: bool,
     title: Option<SharedString>,
-    pending_resume_secs: Option<f64>,
+    pending_resume_hud_secs: Option<f64>,
+    loading: bool,
+    buffering: bool,
+    buffer_percent: u8,
+    cached_until_secs: f64,
+    cache_duration_secs: f64,
+    cache_speed_bps: u64,
+    seeking: bool,
+    last_log_error: Option<String>,
+    retry_attempt: u32,
+    retry_at: Option<Instant>,
+    resume_after_retry_secs: Option<f64>,
+    stable_playback_since: Option<Instant>,
     paused: bool,
     eof_reached: bool,
     position_secs: f64,
@@ -274,9 +289,23 @@ impl PlayerView {
             hwdec_active: None,
             api_version: None,
             error_message,
+            error_retryable: false,
             current_source: None,
+            is_stream: false,
             title: None,
-            pending_resume_secs: None,
+            pending_resume_hud_secs: None,
+            loading: false,
+            buffering: false,
+            buffer_percent: 0,
+            cached_until_secs: 0.0,
+            cache_duration_secs: 0.0,
+            cache_speed_bps: 0,
+            seeking: false,
+            last_log_error: None,
+            retry_attempt: 0,
+            retry_at: None,
+            resume_after_retry_secs: None,
+            stable_playback_since: None,
             paused: false,
             eof_reached: false,
             position_secs: 0.0,
@@ -335,8 +364,8 @@ impl PlayerView {
             dirty = true;
         }
 
-        let mut pending_seek: Option<f64> = None;
         let mut resumed_hud: Option<f64> = None;
+        let mut reconnected_hud = false;
 
         if let Some(player) = &self.player {
             for event in player.poll_events() {
@@ -352,33 +381,79 @@ impl PlayerView {
                     PlayerEvent::FileLoaded { title } => {
                         // Only update title if we are actively playing a source;
                         // never let a late event drag the user back from Home/Settings.
-                        if self.current_source.is_some() && !title.is_empty() {
-                            self.title = Some(SharedString::from(title.clone()));
-                            if let Some(src) = &self.current_source {
-                                self.store.update_progress(
-                                    src,
-                                    Some(&title),
-                                    self.position_secs,
-                                    self.duration_secs,
-                                );
+                        if self.current_source.is_some() {
+                            self.loading = false;
+                            self.error_message = None;
+                            self.error_retryable = false;
+                            self.retry_at = None;
+                            if self.retry_attempt > 0 {
+                                reconnected_hud = true;
                             }
-                        }
-                        if self.current_source.is_some()
-                            && let Some(resume_at) = self.pending_resume_secs.take()
-                        {
-                            pending_seek = Some(resume_at);
+                            self.stable_playback_since = Some(Instant::now());
+                            if !title.is_empty() {
+                                self.title = Some(SharedString::from(title.clone()));
+                                if let Some(src) = &self.current_source {
+                                    self.store.update_progress(
+                                        src,
+                                        Some(&title),
+                                        self.position_secs,
+                                        self.duration_secs,
+                                    );
+                                }
+                            }
+                            if let Some(resume_at) = self.pending_resume_hud_secs.take() {
+                                resumed_hud = Some(resume_at);
+                            }
                         }
                     }
                     PlayerEvent::Ended { error } => {
                         if self.current_source.is_some()
                             && let Some(err) = error
                         {
-                            self.error_message = Some(SharedString::from(format!(
-                                "Playback stopped: {err}. Check the file or link and try again."
-                            )));
+                            self.loading = false;
+                            self.buffering = false;
+                            self.seeking = false;
+                            self.stable_playback_since = None;
+                            let detail = self.last_log_error.as_deref().unwrap_or(err.as_str());
+                            let (friendly, retryable) =
+                                classify_stream_error(detail, self.is_stream);
+                            self.error_retryable = retryable;
+                            if self.is_stream
+                                && retryable
+                                && self.retry_attempt < MAX_STREAM_RETRIES
+                            {
+                                self.retry_attempt += 1;
+                                let delay_secs = match self.retry_attempt {
+                                    1 => 1.5,
+                                    2 => 3.0,
+                                    _ => 6.0,
+                                };
+                                self.retry_at =
+                                    Some(Instant::now() + Duration::from_secs_f64(delay_secs));
+                                self.resume_after_retry_secs =
+                                    (self.position_secs > 2.0).then_some(self.position_secs);
+                                self.error_message = Some(SharedString::from(format!(
+                                    "{friendly} Retrying ({}/{MAX_STREAM_RETRIES})…",
+                                    self.retry_attempt
+                                )));
+                            } else {
+                                self.retry_at = None;
+                                self.error_message = Some(SharedString::from(friendly));
+                            }
                         }
                     }
                     PlayerEvent::EofReached(eof) => self.eof_reached = eof,
+                    PlayerEvent::Buffering(buffering) => {
+                        self.buffering = buffering;
+                        if !buffering {
+                            self.buffer_percent = 100;
+                        }
+                    }
+                    PlayerEvent::BufferProgress(pct) => self.buffer_percent = pct,
+                    PlayerEvent::CachedUntil(ts) => self.cached_until_secs = ts,
+                    PlayerEvent::CacheDuration(dur) => self.cache_duration_secs = dur,
+                    PlayerEvent::CacheSpeed(bps) => self.cache_speed_bps = bps,
+                    PlayerEvent::Seeking(seeking) => self.seeking = seeking,
                     PlayerEvent::Position(pos) if !self.seek_dragging => self.position_secs = pos,
                     PlayerEvent::Position(_) => {}
                     PlayerEvent::Duration(dur) => self.duration_secs = dur,
@@ -393,16 +468,32 @@ impl PlayerView {
                         self.video_size = Some((width, height));
                     }
                     PlayerEvent::HwdecActive(hw) => self.hwdec_active = hw,
+                    PlayerEvent::LogMessage {
+                        level,
+                        prefix,
+                        text,
+                    } => {
+                        if matches!(level.as_str(), "error" | "fatal" | "warn")
+                            && (prefix.contains("stream")
+                                || prefix.contains("ffmpeg")
+                                || prefix.contains("demux")
+                                || prefix.contains("lavf")
+                                || prefix.contains("http")
+                                || prefix.contains("tls")
+                                || text.contains("HTTP error")
+                                || text.contains("403")
+                                || text.contains("404")
+                                || text.contains("timed out")
+                                || text.contains("refused"))
+                        {
+                            self.last_log_error = Some(text);
+                        }
+                    }
                     PlayerEvent::Error(err) => {
                         self.error_message = Some(SharedString::from(err));
+                        self.error_retryable = self.is_stream;
                     }
                 }
-            }
-
-            if let Some(target) = pending_seek {
-                let _ = player.seek_absolute(target);
-                self.position_secs = target;
-                resumed_hud = Some(target);
             }
 
             if self.screen == AppScreen::Player
@@ -412,15 +503,43 @@ impl PlayerView {
                 if let Some(prev) = self.current_frame.replace(next_img) {
                     self.retired_frames.push(prev);
                 }
+                self.loading = false;
                 dirty = true;
             }
         }
 
-        if let Some(target) = resumed_hud {
+        if reconnected_hud {
+            self.show_hud(LucideIcon::RefreshCw, "Reconnected");
+        } else if let Some(target) = resumed_hud {
             self.show_hud(
                 LucideIcon::RotateCcw,
                 format!("Resumed at {}", format_time(target)),
             );
+        }
+
+        // Reset retry counter after 8 seconds of stable playback.
+        if let Some(since) = self.stable_playback_since
+            && !self.buffering
+            && !self.loading
+            && !self.paused
+            && since.elapsed() >= Duration::from_secs(8)
+        {
+            self.retry_attempt = 0;
+            self.stable_playback_since = None;
+        }
+
+        // Drive automatic stream retry countdown.
+        if let Some(deadline) = self.retry_at {
+            dirty = true;
+            if Instant::now() >= deadline {
+                self.retry_at = None;
+                self.retry_current_source(false, cx);
+            }
+        }
+
+        // Keep redrawing smoothly while buffering/loading/seeking indicators are visible.
+        if self.screen == AppScreen::Player && (self.loading || self.buffering || self.seeking) {
+            dirty = true;
         }
 
         // Persist playback progress periodically so crash/exit keeps resume position.
@@ -442,6 +561,9 @@ impl PlayerView {
             || self.seek_dragging
             || self.seek_hovered
             || self.active_menu.is_some()
+            || self.loading
+            || self.buffering
+            || self.retry_at.is_some()
             || self.last_pointer_move.elapsed() < Duration::from_secs(2);
         if should_show != self.controls_visible {
             self.controls_visible = should_show;
@@ -506,13 +628,27 @@ impl PlayerView {
 
         self.store.record_recent(&trimmed, &label);
         self.current_source = Some(trimmed.clone());
+        self.is_stream = is_stream_url(&trimmed);
         self.title = Some(SharedString::from(label));
-        self.pending_resume_secs = resume_at;
+        self.pending_resume_hud_secs = resume_at;
+        self.loading = true;
+        self.buffering = false;
+        self.buffer_percent = 0;
+        self.cached_until_secs = 0.0;
+        self.cache_duration_secs = 0.0;
+        self.cache_speed_bps = 0;
+        self.seeking = false;
+        self.last_log_error = None;
+        self.retry_attempt = 0;
+        self.retry_at = None;
+        self.resume_after_retry_secs = None;
+        self.stable_playback_since = None;
         self.error_message = None;
+        self.error_retryable = false;
         self.screen = AppScreen::Player;
         self.paused = false;
         self.eof_reached = false;
-        self.position_secs = 0.0;
+        self.position_secs = resume_at.unwrap_or(0.0);
         self.duration_secs = 0.0;
         self.tracks.clear();
         self.active_menu = None;
@@ -523,8 +659,44 @@ impl PlayerView {
         let default_speed = self.store.settings().default_speed.clamp(0.25, 4.0);
         self.speed = default_speed;
         let _ = player.set_speed(default_speed);
-        if let Err(err) = player.load(trimmed) {
+        if let Err(err) = player.load_at(trimmed, resume_at) {
+            self.loading = false;
             self.error_message = Some(SharedString::from(format!("Could not open media: {err}")));
+            self.error_retryable = self.is_stream;
+        }
+        cx.notify();
+    }
+
+    fn retry_current_source(&mut self, manual: bool, cx: &mut Context<Self>) {
+        let Some(src) = self.current_source.clone() else {
+            return;
+        };
+        let Some(player) = &self.player else {
+            return;
+        };
+        if manual {
+            self.retry_attempt = 0;
+            self.error_message = None;
+            self.error_retryable = false;
+        }
+        let resume_at = self
+            .resume_after_retry_secs
+            .take()
+            .or_else(|| (self.position_secs > 2.0).then_some(self.position_secs));
+        self.retry_at = None;
+        self.loading = true;
+        self.buffering = false;
+        self.buffer_percent = 0;
+        self.seeking = false;
+        self.last_log_error = None;
+        self.eof_reached = false;
+        self.paused = false;
+        self.controls_visible = true;
+        self.last_pointer_move = Instant::now();
+        if let Err(err) = player.load_at(src, resume_at) {
+            self.loading = false;
+            self.error_message = Some(SharedString::from(format!("Retry failed: {err}")));
+            self.error_retryable = true;
         }
         cx.notify();
     }
@@ -536,7 +708,22 @@ impl PlayerView {
         }
         self.screen = AppScreen::Home;
         self.current_source = None;
-        self.pending_resume_secs = None;
+        self.is_stream = false;
+        self.pending_resume_hud_secs = None;
+        self.loading = false;
+        self.buffering = false;
+        self.buffer_percent = 0;
+        self.cached_until_secs = 0.0;
+        self.cache_duration_secs = 0.0;
+        self.cache_speed_bps = 0;
+        self.seeking = false;
+        self.last_log_error = None;
+        self.retry_attempt = 0;
+        self.retry_at = None;
+        self.resume_after_retry_secs = None;
+        self.stable_playback_since = None;
+        self.error_message = None;
+        self.error_retryable = false;
         self.paused = false;
         self.eof_reached = false;
         self.title = None;
@@ -1489,9 +1676,35 @@ impl PlayerView {
                         )
                     })
                     .when(menu == ActiveMenu::Info, |el| {
+                        let state_label = if self.retry_at.is_some() {
+                            format!("Retrying ({}/{MAX_STREAM_RETRIES})", self.retry_attempt)
+                        } else if self.loading {
+                            "Loading".to_string()
+                        } else if self.buffering {
+                            format!("Buffering {}%", self.buffer_percent)
+                        } else if self.seeking {
+                            "Seeking".to_string()
+                        } else if self.paused {
+                            "Paused".to_string()
+                        } else {
+                            "Playing".to_string()
+                        };
+                        let buffered_label = if self.cache_duration_secs > 0.05 {
+                            format!("{:.1}s", self.cache_duration_secs)
+                        } else {
+                            "—".to_string()
+                        };
+                        let dl_speed_label = if self.cache_speed_bps > 0 {
+                            format_bitrate(self.cache_speed_bps)
+                        } else {
+                            "—".to_string()
+                        };
                         el.child(
                             v_flex()
                                 .gap_1()
+                                .child(info_row("State", state_label, palette))
+                                .child(info_row("Buffered", buffered_label, palette))
+                                .child(info_row("Download speed", dl_speed_label, palette))
                                 .child(info_row("Resolution", resolution, palette))
                                 .child(info_row("Renderer", backend_name.to_string(), palette))
                                 .child(info_row("Decoder", hwdec_name, palette))
@@ -2287,6 +2500,41 @@ impl PlayerView {
         } else {
             0.0
         };
+        let buffered_ratio = if self.duration_secs > 0.0 && self.cached_until_secs > 0.0 {
+            (self.cached_until_secs / self.duration_secs).clamp(ratio as f64, 1.0) as f32
+        } else {
+            0.0
+        };
+        let status_text: Option<String> = if let Some(deadline) = self.retry_at {
+            let secs = deadline
+                .saturating_duration_since(Instant::now())
+                .as_secs_f32()
+                .ceil() as u32;
+            Some(format!(
+                "Retrying ({}/{MAX_STREAM_RETRIES}) in {secs}s…",
+                self.retry_attempt
+            ))
+        } else if self.loading {
+            Some(if self.is_stream {
+                "Loading stream…".to_string()
+            } else {
+                "Loading…".to_string()
+            })
+        } else if self.buffering {
+            let mut s = if self.buffer_percent > 0 && self.buffer_percent < 100 {
+                format!("Buffering {}%", self.buffer_percent)
+            } else {
+                "Buffering…".to_string()
+            };
+            if self.cache_speed_bps > 0 {
+                s.push_str(&format!(" · {}", format_bitrate(self.cache_speed_bps)));
+            }
+            Some(s)
+        } else if self.seeking {
+            Some("Seeking…".to_string())
+        } else {
+            None
+        };
         let is_expanded = self.seek_hovered || self.seek_dragging;
         let track_height = if is_expanded { px(6.) } else { px(4.) };
         let play_icon = if self.paused || self.eof_reached {
@@ -2422,6 +2670,19 @@ impl PlayerView {
                                         .rounded_full()
                                         .bg(palette.track)
                                         .relative()
+                                        // Downloaded/cached range in blue (matches design spec).
+                                        .when(buffered_ratio > ratio + 0.002, |el| {
+                                            el.child(
+                                                div()
+                                                    .absolute()
+                                                    .left_0()
+                                                    .top_0()
+                                                    .h_full()
+                                                    .w(relative(buffered_ratio))
+                                                    .rounded_full()
+                                                    .bg(palette.downloaded.opacity(0.65)),
+                                            )
+                                        })
                                         .child(
                                             div()
                                                 .h_full()
@@ -2528,6 +2789,43 @@ impl PlayerView {
                                 ))
                                 .child(div().w(px(88.)).child(Slider::new(&self.volume_slider))),
                         )
+                        // Center: live buffering / loading / seeking / retry indicator
+                        .when_some(status_text, |row, text| {
+                            let is_retry = self.retry_at.is_some();
+                            let icon = if is_retry {
+                                LucideIcon::CircleAlert
+                            } else {
+                                LucideIcon::LoaderCircle
+                            };
+                            let color = if is_retry {
+                                palette.warning
+                            } else {
+                                palette.downloaded
+                            };
+                            row.child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded(px(6.))
+                                    .bg(palette.window_bg.opacity(0.85))
+                                    .border_1()
+                                    .border_color(color.opacity(0.45))
+                                    .child(Icon::new(icon).size(px(12.)).text_color(color))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if is_retry {
+                                                palette.warning
+                                            } else {
+                                                palette.text
+                                            })
+                                            .child(text),
+                                    ),
+                            )
+                        })
                         // Right: speed popover, subtitles popover, audio popover, more, fullscreen
                         .child(
                             h_flex()
@@ -2820,22 +3118,62 @@ impl Render for PlayerView {
                                 ),
                         )
                         .child(
-                            div()
-                                .id("dismiss-error")
-                                .size(px(22.))
-                                .flex()
+                            h_flex()
+                                .gap_1p5()
                                 .items_center()
-                                .justify_center()
-                                .rounded(px(4.))
-                                .hover(|s| s.bg(palette.raised))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.error_message = None;
-                                    cx.notify();
-                                }))
+                                .flex_shrink_0()
+                                .when(self.retry_at.is_some(), |row| {
+                                    row.child(
+                                        Button::new("cancel-retry-error")
+                                            .small()
+                                            .label("Cancel")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                            this.retry_at = None;
+                                            this.error_message = Some(SharedString::from(
+                                                "Auto-retry cancelled. Click Retry to try again.",
+                                            ));
+                                            this.error_retryable = true;
+                                            cx.notify();
+                                        })),
+                                    )
+                                })
+                                .when(
+                                    self.current_source.is_some()
+                                        && (self.error_retryable || self.is_stream),
+                                    |row| {
+                                        row.child(
+                                            Button::new("retry-error-btn")
+                                                .small()
+                                                .label(if self.retry_at.is_some() {
+                                                    "Retry now"
+                                                } else {
+                                                    "Retry"
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.retry_current_source(true, cx);
+                                                })),
+                                        )
+                                    },
+                                )
                                 .child(
-                                    Icon::new(LucideIcon::X)
-                                        .size(px(12.))
-                                        .text_color(palette.secondary_text),
+                                    div()
+                                        .id("dismiss-error")
+                                        .size(px(22.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(4.))
+                                        .hover(|s| s.bg(palette.raised))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.error_message = None;
+                                            this.retry_at = None;
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            Icon::new(LucideIcon::X)
+                                                .size(px(12.))
+                                                .text_color(palette.secondary_text),
+                                        ),
                                 ),
                         ),
                 )
@@ -3414,5 +3752,96 @@ fn format_time(seconds: f64) -> String {
         format!("{h}:{m:02}:{s:02}")
     } else {
         format!("{m}:{s:02}")
+    }
+}
+
+fn format_bitrate(bytes_per_sec: u64) -> String {
+    let bps = bytes_per_sec as f64;
+    if bps >= 1_048_576.0 {
+        format!("{:.1} MB/s", bps / 1_048_576.0)
+    } else if bps >= 1024.0 {
+        format!("{:.0} KB/s", bps / 1024.0)
+    } else {
+        format!("{bytes_per_sec} B/s")
+    }
+}
+
+/// Maps raw libmpv/FFmpeg errors into plain-English alerts and reports whether
+/// automatic retry makes sense.
+fn classify_stream_error(raw: &str, is_stream: bool) -> (String, bool) {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("403") || lower.contains("forbidden") {
+        (
+            "The server refused the link (403). It may have expired — paste it again.".to_string(),
+            false,
+        )
+    } else if lower.contains("401") || lower.contains("unauthorized") {
+        (
+            "The server requires authorization (401) for this link.".to_string(),
+            false,
+        )
+    } else if lower.contains("404") || lower.contains("not found") {
+        (
+            "Stream or file not found (404). Check the link and try again.".to_string(),
+            false,
+        )
+    } else if lower.contains("410") || lower.contains("gone") {
+        (
+            "This link is no longer available (410). Paste a fresh link.".to_string(),
+            false,
+        )
+    } else if lower.contains("429") || lower.contains("too many requests") {
+        (
+            "The server rate-limited requests (429).".to_string(),
+            is_stream,
+        )
+    } else if lower.contains("503")
+        || lower.contains("502")
+        || lower.contains("504")
+        || lower.contains("500")
+    {
+        (
+            "The streaming server returned a temporary error.".to_string(),
+            is_stream,
+        )
+    } else if lower.contains("tls") || lower.contains("ssl") || lower.contains("certificate") {
+        (
+            "Secure connection failed (TLS/certificate error).".to_string(),
+            false,
+        )
+    } else if lower.contains("timed out") || lower.contains("timeout") {
+        ("Connection timed out.".to_string(), is_stream)
+    } else if lower.contains("failed to resolve")
+        || lower.contains("name or service")
+        || lower.contains("could not resolve")
+        || lower.contains("no such host")
+    {
+        (
+            "Could not reach the server. Check the URL and internet connection.".to_string(),
+            is_stream,
+        )
+    } else if lower.contains("connection reset")
+        || lower.contains("connection refused")
+        || lower.contains("broken pipe")
+        || lower.contains("end of file")
+        || lower.contains("network")
+    {
+        ("Connection to the stream dropped.".to_string(), is_stream)
+    } else if !is_stream {
+        (
+            format!("Could not play local file: {raw}. Check that it still exists."),
+            false,
+        )
+    } else if lower.contains("unrecognized")
+        || lower.contains("invalid data")
+        || lower.contains("unsupported")
+        || lower.contains("unknown format")
+    {
+        (
+            "This stream format or codec could not be played.".to_string(),
+            false,
+        )
+    } else {
+        (format!("Stream error: {raw}."), true)
     }
 }

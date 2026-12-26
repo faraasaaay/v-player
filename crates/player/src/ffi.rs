@@ -87,6 +87,14 @@ pub struct mpv_event_end_file {
 }
 
 #[repr(C)]
+pub struct mpv_event_log_message {
+    pub prefix: *const c_char,
+    pub level: *const c_char,
+    pub text: *const c_char,
+    pub log_level: c_int,
+}
+
+#[repr(C)]
 pub struct mpv_render_param {
     pub param_type: c_int,
     pub data: *mut c_void,
@@ -151,6 +159,8 @@ pub struct MpvApi {
         name: *const c_char,
         format: c_int,
     ) -> c_int,
+    pub request_log_messages:
+        unsafe extern "C" fn(ctx: *mut mpv_handle, min_level: *const c_char) -> c_int,
     pub wait_event: unsafe extern "C" fn(ctx: *mut mpv_handle, timeout: c_double) -> *mut mpv_event,
     pub wakeup: unsafe extern "C" fn(ctx: *mut mpv_handle),
 
@@ -244,6 +254,7 @@ impl MpvApi {
             set_property_string: sym!(b"mpv_set_property_string\0"),
             get_property: sym!(b"mpv_get_property\0"),
             observe_property: sym!(b"mpv_observe_property\0"),
+            request_log_messages: sym!(b"mpv_request_log_messages\0"),
             wait_event: sym!(b"mpv_wait_event\0"),
             wakeup: sym!(b"mpv_wakeup\0"),
             render_context_create: sym!(b"mpv_render_context_create\0"),

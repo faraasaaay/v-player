@@ -12,16 +12,16 @@ use v_player_surface::{CpuFrame, D3d11Surface, SurfaceBackend};
 
 use ffi::{
     MPV_END_FILE_REASON_ERROR, MPV_EVENT_AUDIO_RECONFIG, MPV_EVENT_END_FILE, MPV_EVENT_FILE_LOADED,
-    MPV_EVENT_NONE, MPV_EVENT_PLAYBACK_RESTART, MPV_EVENT_PROPERTY_CHANGE, MPV_EVENT_SHUTDOWN,
-    MPV_EVENT_VIDEO_RECONFIG, MPV_FORMAT_DOUBLE, MPV_FORMAT_FLAG, MPV_FORMAT_INT64,
-    MPV_FORMAT_NONE, MPV_FORMAT_STRING, MPV_RENDER_API_TYPE_D3D11, MPV_RENDER_API_TYPE_SW,
-    MPV_RENDER_PARAM_ADVANCED_CONTROL, MPV_RENDER_PARAM_API_TYPE,
+    MPV_EVENT_LOG_MESSAGE, MPV_EVENT_NONE, MPV_EVENT_PLAYBACK_RESTART, MPV_EVENT_PROPERTY_CHANGE,
+    MPV_EVENT_SHUTDOWN, MPV_EVENT_VIDEO_RECONFIG, MPV_FORMAT_DOUBLE, MPV_FORMAT_FLAG,
+    MPV_FORMAT_INT64, MPV_FORMAT_NONE, MPV_FORMAT_STRING, MPV_RENDER_API_TYPE_D3D11,
+    MPV_RENDER_API_TYPE_SW, MPV_RENDER_PARAM_ADVANCED_CONTROL, MPV_RENDER_PARAM_API_TYPE,
     MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, MPV_RENDER_PARAM_D3D11_FBO,
     MPV_RENDER_PARAM_D3D11_INIT_PARAMS, MPV_RENDER_PARAM_INVALID, MPV_RENDER_PARAM_RENDERER,
     MPV_RENDER_PARAM_SW_FORMAT, MPV_RENDER_PARAM_SW_POINTER, MPV_RENDER_PARAM_SW_SIZE,
     MPV_RENDER_PARAM_SW_STRIDE, MPV_RENDER_RENDERER_GPU_NEXT, MPV_RENDER_UPDATE_FRAME,
     MPV_SW_FORMAT_BGR0, MpvApi, mpv_d3d11_fbo, mpv_d3d11_init_params, mpv_event_end_file,
-    mpv_event_property, mpv_handle, mpv_render_context, mpv_render_param,
+    mpv_event_log_message, mpv_event_property, mpv_handle, mpv_render_context, mpv_render_param,
 };
 
 #[derive(Debug, Error)]
@@ -72,6 +72,12 @@ pub enum PlayerEvent {
         error: Option<String>,
     },
     EofReached(bool),
+    Buffering(bool),
+    BufferProgress(u8),
+    CachedUntil(f64),
+    CacheDuration(f64),
+    CacheSpeed(u64),
+    Seeking(bool),
     Position(f64),
     Duration(f64),
     Paused(bool),
@@ -86,13 +92,21 @@ pub enum PlayerEvent {
         height: u32,
     },
     HwdecActive(Option<String>),
+    LogMessage {
+        level: String,
+        prefix: String,
+        text: String,
+    },
     Error(String),
 }
 
 /// Commands posted asynchronously from the UI thread to the mpv worker thread.
 #[derive(Debug)]
 enum PlayerCommand {
-    Load(String),
+    Load {
+        source: String,
+        start_secs: Option<f64>,
+    },
     SetPaused(bool),
     TogglePause,
     SeekAbsolute(f64),
@@ -115,6 +129,11 @@ enum PlayerCommand {
 /// Stable backend-agnostic interface used by the GPUI app crate.
 pub trait Player: Send {
     fn load(&self, source: impl Into<String>) -> Result<(), PlayerError>;
+    fn load_at(
+        &self,
+        source: impl Into<String>,
+        start_secs: Option<f64>,
+    ) -> Result<(), PlayerError>;
     fn set_paused(&self, paused: bool) -> Result<(), PlayerError>;
     fn toggle_pause(&self) -> Result<(), PlayerError>;
     fn seek_absolute(&self, seconds: f64) -> Result<(), PlayerError>;
@@ -151,6 +170,12 @@ const OBS_TRACK_LIST: u64 = 11;
 const OBS_AID: u64 = 12;
 const OBS_SID: u64 = 13;
 const OBS_EOF_REACHED: u64 = 14;
+const OBS_PAUSED_FOR_CACHE: u64 = 15;
+const OBS_CACHE_BUFFERING_STATE: u64 = 16;
+const OBS_DEMUXER_CACHE_TIME: u64 = 17;
+const OBS_DEMUXER_CACHE_DURATION: u64 = 18;
+const OBS_CACHE_SPEED: u64 = 19;
+const OBS_SEEKING: u64 = 20;
 
 struct RenderSignal {
     dirty: AtomicBool,
@@ -250,11 +275,11 @@ impl MpvPlayer {
         set_opt(&api, mpv, "keep-open", "yes")?;
         set_opt(&api, mpv, "osd-level", "0")?;
         set_opt(&api, mpv, "ytdl", "no")?;
-        set_opt(&api, mpv, "demuxer-max-bytes", "150MiB")?;
-        set_opt(&api, mpv, "demuxer-max-back-bytes", "75MiB")?;
         set_opt(&api, mpv, "cache", "yes")?;
+        set_opt(&api, mpv, "demuxer-max-bytes", "200MiB")?;
+        set_opt(&api, mpv, "demuxer-max-back-bytes", "100MiB")?;
         set_opt(&api, mpv, "tone-mapping", "auto")?;
-        set_opt(&api, mpv, "hr-seek", "yes")?;
+        set_opt(&api, mpv, "hr-seek", "default")?;
         set_opt(&api, mpv, "volume-max", "150")?;
         set_opt(
             &api,
@@ -263,10 +288,30 @@ impl MpvPlayer {
             if auto_load_subtitles { "fuzzy" } else { "no" },
         )?;
 
+        // Fast startup, buffering telemetry, and resilient network reconnection
+        // (best-effort so differing libmpv/FFmpeg builds never fail to start).
+        set_opt_best_effort(&api, mpv, "cache-pause-initial", "no");
+        set_opt_best_effort(&api, mpv, "cache-pause-wait", "1");
+        set_opt_best_effort(&api, mpv, "demuxer-readahead-secs", "20");
+        set_opt_best_effort(&api, mpv, "network-timeout", "15");
+        set_opt_best_effort(
+            &api,
+            mpv,
+            "stream-lavf-o",
+            "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5,reconnect_on_network_error=1,reconnect_on_http_error=5xx",
+        );
+
         let init_rc = unsafe { (api.initialize)(mpv) };
         if init_rc < 0 {
             unsafe { (api.terminate_destroy)(mpv) };
             return Err(PlayerError::Mpv(api.format_error(init_rc)));
+        }
+
+        if let Ok(level) = CString::new("warn") {
+            let rc = unsafe { (api.request_log_messages)(mpv, level.as_ptr()) };
+            if rc < 0 {
+                tracing::warn!(error = %api.format_error(rc), "request_log_messages failed");
+            }
         }
 
         // Register property observers before starting the event thread.
@@ -290,6 +335,36 @@ impl MpvPlayer {
         observe(&api, mpv, OBS_AID, "aid", MPV_FORMAT_NONE);
         observe(&api, mpv, OBS_SID, "sid", MPV_FORMAT_NONE);
         observe(&api, mpv, OBS_EOF_REACHED, "eof-reached", MPV_FORMAT_FLAG);
+        observe(
+            &api,
+            mpv,
+            OBS_PAUSED_FOR_CACHE,
+            "paused-for-cache",
+            MPV_FORMAT_FLAG,
+        );
+        observe(
+            &api,
+            mpv,
+            OBS_CACHE_BUFFERING_STATE,
+            "cache-buffering-state",
+            MPV_FORMAT_INT64,
+        );
+        observe(
+            &api,
+            mpv,
+            OBS_DEMUXER_CACHE_TIME,
+            "demuxer-cache-time",
+            MPV_FORMAT_DOUBLE,
+        );
+        observe(
+            &api,
+            mpv,
+            OBS_DEMUXER_CACHE_DURATION,
+            "demuxer-cache-duration",
+            MPV_FORMAT_DOUBLE,
+        );
+        observe(&api, mpv, OBS_CACHE_SPEED, "cache-speed", MPV_FORMAT_INT64);
+        observe(&api, mpv, OBS_SEEKING, "seeking", MPV_FORMAT_FLAG);
 
         let (render_ctx, d3d11_surface, backend) = match try_init_d3d11(&api, mpv) {
             Ok((ctx, surface)) => {
@@ -382,7 +457,18 @@ impl MpvPlayer {
 
 impl Player for MpvPlayer {
     fn load(&self, source: impl Into<String>) -> Result<(), PlayerError> {
-        self.send(PlayerCommand::Load(source.into()))
+        self.load_at(source, None)
+    }
+
+    fn load_at(
+        &self,
+        source: impl Into<String>,
+        start_secs: Option<f64>,
+    ) -> Result<(), PlayerError> {
+        self.send(PlayerCommand::Load {
+            source: source.into(),
+            start_secs: start_secs.filter(|s| s.is_finite() && *s > 0.5),
+        })
     }
 
     fn set_paused(&self, paused: bool) -> Result<(), PlayerError> {
@@ -509,6 +595,12 @@ fn set_opt(api: &MpvApi, mpv: *mut mpv_handle, key: &str, value: &str) -> Result
         )));
     }
     Ok(())
+}
+
+fn set_opt_best_effort(api: &MpvApi, mpv: *mut mpv_handle, key: &str, value: &str) {
+    if let Err(err) = set_opt(api, mpv, key, value) {
+        tracing::warn!(option = key, %err, "optional mpv setting unsupported");
+    }
 }
 
 fn observe(api: &MpvApi, mpv: *mut mpv_handle, id: u64, name: &str, format: c_int) {
@@ -752,8 +844,18 @@ fn run_event_loop(
     while !should_exit {
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
-                PlayerCommand::Load(source) => {
-                    send_command(&api, mpv, &["loadfile", &source, "replace"]);
+                PlayerCommand::Load { source, start_secs } => {
+                    // Use per-file start option so mpv seeks during demux open
+                    // instead of downloading/decoding from 0:00 first.
+                    let start_opt = match start_secs {
+                        Some(secs) => format!("start={secs:.3}"),
+                        None => "start=none".to_string(),
+                    };
+                    send_command(
+                        &api,
+                        mpv,
+                        &["loadfile", &source, "replace", "-1", &start_opt],
+                    );
                     set_flag(&api, mpv, "pause", false);
                 }
                 PlayerCommand::SetPaused(paused) => set_flag(&api, mpv, "pause", paused),
@@ -815,6 +917,38 @@ fn run_event_loop(
             MPV_EVENT_NONE => {}
             MPV_EVENT_SHUTDOWN => {
                 should_exit = true;
+            }
+            MPV_EVENT_LOG_MESSAGE if !ev.data.is_null() => {
+                let msg = unsafe { &*(ev.data as *const mpv_event_log_message) };
+                let level = if msg.level.is_null() {
+                    String::new()
+                } else {
+                    unsafe { CStr::from_ptr(msg.level) }
+                        .to_string_lossy()
+                        .into_owned()
+                };
+                let prefix = if msg.prefix.is_null() {
+                    String::new()
+                } else {
+                    unsafe { CStr::from_ptr(msg.prefix) }
+                        .to_string_lossy()
+                        .into_owned()
+                };
+                let text = if msg.text.is_null() {
+                    String::new()
+                } else {
+                    unsafe { CStr::from_ptr(msg.text) }
+                        .to_string_lossy()
+                        .trim()
+                        .to_string()
+                };
+                if !text.is_empty() {
+                    let _ = event_tx.send(PlayerEvent::LogMessage {
+                        level,
+                        prefix,
+                        text,
+                    });
+                }
             }
             MPV_EVENT_FILE_LOADED => {
                 let title = get_string(&api, mpv, "media-title").unwrap_or_default();
@@ -921,6 +1055,38 @@ fn run_event_loop(
                     OBS_EOF_REACHED if prop.format == MPV_FORMAT_FLAG && !prop.data.is_null() => {
                         let v = unsafe { *(prop.data as *const c_int) != 0 };
                         let _ = event_tx.send(PlayerEvent::EofReached(v));
+                    }
+                    OBS_PAUSED_FOR_CACHE
+                        if prop.format == MPV_FORMAT_FLAG && !prop.data.is_null() =>
+                    {
+                        let v = unsafe { *(prop.data as *const c_int) != 0 };
+                        let _ = event_tx.send(PlayerEvent::Buffering(v));
+                    }
+                    OBS_CACHE_BUFFERING_STATE
+                        if prop.format == MPV_FORMAT_INT64 && !prop.data.is_null() =>
+                    {
+                        let v = unsafe { *(prop.data as *const i64) }.clamp(0, 100) as u8;
+                        let _ = event_tx.send(PlayerEvent::BufferProgress(v));
+                    }
+                    OBS_DEMUXER_CACHE_TIME
+                        if prop.format == MPV_FORMAT_DOUBLE && !prop.data.is_null() =>
+                    {
+                        let v = unsafe { *(prop.data as *const c_double) }.max(0.0);
+                        let _ = event_tx.send(PlayerEvent::CachedUntil(v));
+                    }
+                    OBS_DEMUXER_CACHE_DURATION
+                        if prop.format == MPV_FORMAT_DOUBLE && !prop.data.is_null() =>
+                    {
+                        let v = unsafe { *(prop.data as *const c_double) }.max(0.0);
+                        let _ = event_tx.send(PlayerEvent::CacheDuration(v));
+                    }
+                    OBS_CACHE_SPEED if prop.format == MPV_FORMAT_INT64 && !prop.data.is_null() => {
+                        let v = unsafe { *(prop.data as *const i64) }.max(0) as u64;
+                        let _ = event_tx.send(PlayerEvent::CacheSpeed(v));
+                    }
+                    OBS_SEEKING if prop.format == MPV_FORMAT_FLAG && !prop.data.is_null() => {
+                        let v = unsafe { *(prop.data as *const c_int) != 0 };
+                        let _ = event_tx.send(PlayerEvent::Seeking(v));
                     }
                     _ => {}
                 }
