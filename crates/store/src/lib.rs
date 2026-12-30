@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-const MAX_RECENT_ITEMS: usize = 30;
+const MAX_RECENT_ITEMS: usize = 40;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -13,18 +13,94 @@ pub enum StoreError {
     Io(String),
 }
 
+/// Controls when the OS display sleep lock is held.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SleepMode {
+    /// Prevent display/system sleep while a video or stream is actively playing.
+    #[default]
+    WhilePlaying,
+    /// Prevent display/system sleep whenever v-player is open.
+    AlwaysOpen,
+    /// Never block display/system sleep.
+    Off,
+}
+
+/// High-level presets for demuxer caching and network latency.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CachePreset {
+    /// Minimal buffering for live streams / IPTV.
+    LowLatency,
+    /// Balanced startup speed and smooth seeking.
+    #[default]
+    Balanced,
+    /// Larger buffer for slower or unstable connections.
+    Aggressive,
+    /// User-customized cache parameters.
+    Custom,
+}
+
+/// Controls `libmpv`'s `hr-seek` mode.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SeekPrecision {
+    /// Fastest keyframe-aligned seeking.
+    Fast,
+    /// mpv default (exact on deliberate seeks, fast otherwise).
+    #[default]
+    Balanced,
+    /// Always frame-exact seeking.
+    Exact,
+}
+
+impl SeekPrecision {
+    pub fn as_mpv(self) -> &'static str {
+        match self {
+            Self::Fast => "no",
+            Self::Balanced => "default",
+            Self::Exact => "yes",
+        }
+    }
+}
+
 /// Persisted application settings stored under `%APPDATA%\v-player\state.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
+    // Playback
     pub volume: f64,
     pub muted: bool,
+    pub volume_max: f64,
+    pub volume_step: f64,
     pub default_speed: f64,
+    pub remember_speed: bool,
     pub remember_position: bool,
-    pub auto_load_subtitles: bool,
-    pub auto_check_updates: bool,
     pub hwdec_enabled: bool,
     pub seek_step_secs: f64,
+    pub controls_auto_hide_secs: u32,
+    pub sleep_mode: SleepMode,
+
+    // Subtitles
+    pub auto_load_subtitles: bool,
+    pub sub_scale: f64,
+    pub sub_pos: u32,
+
+    // Network & caching
+    pub cache_preset: CachePreset,
+    pub cache_enabled: bool,
+    pub cache_max_mb: u32,
+    pub cache_back_mb: u32,
+    pub readahead_secs: u32,
+    pub cache_pause: bool,
+    pub cache_pause_initial: bool,
+    pub cache_pause_wait_secs: f64,
+    pub network_timeout_secs: u32,
+    pub auto_reconnect: bool,
+    pub max_stream_retries: u32,
+    pub seek_precision: SeekPrecision,
+    pub user_agent: String,
+    pub referrer: String,
+
+    // Updates & legacy placeholders
+    pub auto_check_updates: bool,
     pub direct_connection: bool,
     pub max_cache_gb: u32,
 }
@@ -34,15 +110,90 @@ impl Default for AppSettings {
         Self {
             volume: 100.0,
             muted: false,
+            volume_max: 150.0,
+            volume_step: 5.0,
             default_speed: 1.0,
+            remember_speed: false,
             remember_position: true,
-            auto_load_subtitles: true,
-            auto_check_updates: true,
             hwdec_enabled: true,
             seek_step_secs: 5.0,
+            controls_auto_hide_secs: 2,
+            sleep_mode: SleepMode::WhilePlaying,
+
+            auto_load_subtitles: true,
+            sub_scale: 1.0,
+            sub_pos: 96,
+
+            cache_preset: CachePreset::Balanced,
+            cache_enabled: true,
+            cache_max_mb: 200,
+            cache_back_mb: 100,
+            readahead_secs: 20,
+            cache_pause: true,
+            cache_pause_initial: false,
+            cache_pause_wait_secs: 1.0,
+            network_timeout_secs: 15,
+            auto_reconnect: true,
+            max_stream_retries: 3,
+            seek_precision: SeekPrecision::Balanced,
+            user_agent: String::new(),
+            referrer: String::new(),
+
+            auto_check_updates: true,
             direct_connection: false,
             max_cache_gb: 5,
         }
+    }
+}
+
+impl AppSettings {
+    /// Applies one of the curated cache presets to the individual cache fields.
+    pub fn apply_cache_preset(&mut self, preset: CachePreset) {
+        self.cache_preset = preset;
+        match preset {
+            CachePreset::LowLatency => {
+                self.cache_enabled = true;
+                self.cache_max_mb = 50;
+                self.cache_back_mb = 25;
+                self.readahead_secs = 2;
+                self.cache_pause = false;
+                self.cache_pause_initial = false;
+                self.cache_pause_wait_secs = 0.5;
+                self.network_timeout_secs = 10;
+                self.seek_precision = SeekPrecision::Fast;
+            }
+            CachePreset::Balanced => {
+                self.cache_enabled = true;
+                self.cache_max_mb = 200;
+                self.cache_back_mb = 100;
+                self.readahead_secs = 20;
+                self.cache_pause = true;
+                self.cache_pause_initial = false;
+                self.cache_pause_wait_secs = 1.0;
+                self.network_timeout_secs = 15;
+                self.seek_precision = SeekPrecision::Balanced;
+            }
+            CachePreset::Aggressive => {
+                self.cache_enabled = true;
+                self.cache_max_mb = 500;
+                self.cache_back_mb = 250;
+                self.readahead_secs = 60;
+                self.cache_pause = true;
+                self.cache_pause_initial = true;
+                self.cache_pause_wait_secs = 2.0;
+                self.network_timeout_secs = 30;
+                self.seek_precision = SeekPrecision::Balanced;
+            }
+            CachePreset::Custom => {}
+        }
+    }
+
+    pub fn reset_cache_defaults(&mut self) {
+        self.apply_cache_preset(CachePreset::Balanced);
+        self.auto_reconnect = true;
+        self.max_stream_retries = 3;
+        self.user_agent.clear();
+        self.referrer.clear();
     }
 }
 
@@ -53,6 +204,7 @@ pub struct RecentItem {
     pub source: String,
     pub title: String,
     pub is_stream: bool,
+    pub pinned: bool,
     pub position_secs: f64,
     pub duration_secs: f64,
     pub last_played_unix: u64,
@@ -64,6 +216,7 @@ impl Default for RecentItem {
             source: String::new(),
             title: String::new(),
             is_stream: false,
+            pinned: false,
             position_secs: 0.0,
             duration_secs: 0.0,
             last_played_unix: 0,
@@ -116,32 +269,43 @@ impl Store {
         self.data.recent.iter().find(|item| item.source == source)
     }
 
-    /// Inserts or moves `source` to the top of the recent list, keeping any
-    /// previously saved resume position when reopening the same item.
+    /// Inserts or moves `source` to the top of its pin group, keeping any
+    /// previously saved resume position and pin state.
     pub fn record_recent(&mut self, source: &str, title: &str) -> Option<f64> {
-        let prev_pos = self
+        let prev = self
             .data
             .recent
             .iter()
             .find(|item| item.source == source)
-            .map(|item| (item.position_secs, item.duration_secs));
+            .map(|item| (item.position_secs, item.duration_secs, item.pinned));
 
         self.data.recent.retain(|item| item.source != source);
-        let (position_secs, duration_secs) = prev_pos.unwrap_or((0.0, 0.0));
-        self.data.recent.insert(
-            0,
-            RecentItem {
-                source: source.to_string(),
-                title: title.to_string(),
-                is_stream: is_stream_url(source),
-                position_secs,
-                duration_secs,
-                last_played_unix: now_unix_secs(),
-            },
-        );
+        let (position_secs, duration_secs, pinned) = prev.unwrap_or((0.0, 0.0, false));
+        let entry = RecentItem {
+            source: source.to_string(),
+            title: title.to_string(),
+            is_stream: is_stream_url(source),
+            pinned,
+            position_secs,
+            duration_secs,
+            last_played_unix: now_unix_secs(),
+        };
+        self.data.recent.insert(0, entry);
+        self.sort_recent();
         self.data.recent.truncate(MAX_RECENT_ITEMS);
         let _ = self.save();
-        prev_pos.map(|(p, _)| p)
+        prev.map(|(p, _, _)| p)
+    }
+
+    pub fn toggle_pin_recent(&mut self, source: &str) -> bool {
+        let mut now_pinned = false;
+        if let Some(item) = self.data.recent.iter_mut().find(|i| i.source == source) {
+            item.pinned = !item.pinned;
+            now_pinned = item.pinned;
+        }
+        self.sort_recent();
+        let _ = self.save();
+        now_pinned
     }
 
     pub fn update_progress(
@@ -173,8 +337,21 @@ impl Store {
     }
 
     pub fn clear_recent(&mut self) {
+        self.data.recent.retain(|item| item.pinned);
+        let _ = self.save();
+    }
+
+    pub fn clear_all_recent(&mut self) {
         self.data.recent.clear();
         let _ = self.save();
+    }
+
+    fn sort_recent(&mut self) {
+        self.data.recent.sort_by(|a, b| {
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| b.last_played_unix.cmp(&a.last_played_unix))
+        });
     }
 
     pub fn save(&self) -> Result<(), StoreError> {

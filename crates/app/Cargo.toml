@@ -28,3 +28,4 @@ semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 velopack.workspace = true
+windows.workspace = true

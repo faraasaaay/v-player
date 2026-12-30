@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod player_view;
+mod sleep_guard;
 mod theme;
 mod updater;
 

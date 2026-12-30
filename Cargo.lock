@@ -271,7 +271,7 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "app"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -287,6 +287,7 @@ dependencies = [
  "v-player-store",
  "v-player-surface",
  "velopack",
+ "windows 0.62.2",
 ]
 
 [[package]]
@@ -7295,7 +7296,7 @@ dependencies = [
 
 [[package]]
 name = "v-player-core"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "crossbeam-channel",
  "libloading",
@@ -7306,14 +7307,14 @@ dependencies = [
 
 [[package]]
 name = "v-player-net"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "thiserror 2.0.24",
 ]
 
 [[package]]
 name = "v-player-store"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7322,14 +7323,14 @@ dependencies = [
 
 [[package]]
 name = "v-player-subtitles"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "thiserror 2.0.24",
 ]
 
 [[package]]
 name = "v-player-surface"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "thiserror 2.0.24",
  "tracing",

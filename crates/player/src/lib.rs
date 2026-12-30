@@ -100,6 +100,42 @@ pub enum PlayerEvent {
     Error(String),
 }
 
+/// Demuxer cache and network tuning passed to `libmpv`.
+#[derive(Debug, Clone)]
+pub struct CacheConfig {
+    pub enabled: bool,
+    pub max_bytes_mb: u32,
+    pub back_bytes_mb: u32,
+    pub readahead_secs: u32,
+    pub pause_on_underrun: bool,
+    pub pause_initial: bool,
+    pub pause_wait_secs: f64,
+    pub network_timeout_secs: u32,
+    pub auto_reconnect: bool,
+    pub hr_seek: String,
+    pub user_agent: String,
+    pub referrer: String,
+}
+
+impl Default for CacheConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_bytes_mb: 200,
+            back_bytes_mb: 100,
+            readahead_secs: 20,
+            pause_on_underrun: true,
+            pause_initial: false,
+            pause_wait_secs: 1.0,
+            network_timeout_secs: 15,
+            auto_reconnect: true,
+            hr_seek: "default".to_string(),
+            user_agent: String::new(),
+            referrer: String::new(),
+        }
+    }
+}
+
 /// Commands posted asynchronously from the UI thread to the mpv worker thread.
 #[derive(Debug)]
 enum PlayerCommand {
@@ -111,7 +147,9 @@ enum PlayerCommand {
     TogglePause,
     SeekAbsolute(f64),
     SeekRelative(f64),
+    FrameStep(bool),
     SetVolume(f64),
+    SetVolumeMax(f64),
     SetMuted(bool),
     SetSpeed(f64),
     SetAudioTrack(Option<i64>),
@@ -119,6 +157,17 @@ enum PlayerCommand {
     LoadSubtitleFile(String),
     SetAudioDelay(f64),
     SetSubtitleDelay(f64),
+    SetSubScale(f64),
+    SetSubPos(u32),
+    SetAspectRatio(Option<String>),
+    SetZoom(f64),
+    SetRotation(i32),
+    SetAbLoop {
+        a: Option<f64>,
+        b: Option<f64>,
+    },
+    Screenshot(String),
+    ApplyCache(CacheConfig),
     SetHwdec(bool),
     SetAutoLoadSubtitles(bool),
     RefreshTracks,
@@ -138,7 +187,9 @@ pub trait Player: Send {
     fn toggle_pause(&self) -> Result<(), PlayerError>;
     fn seek_absolute(&self, seconds: f64) -> Result<(), PlayerError>;
     fn seek_relative(&self, seconds: f64) -> Result<(), PlayerError>;
+    fn frame_step(&self, forward: bool) -> Result<(), PlayerError>;
     fn set_volume(&self, volume: f64) -> Result<(), PlayerError>;
+    fn set_volume_max(&self, max_volume: f64) -> Result<(), PlayerError>;
     fn set_muted(&self, muted: bool) -> Result<(), PlayerError>;
     fn set_speed(&self, speed: f64) -> Result<(), PlayerError>;
     fn set_audio_track(&self, id: Option<i64>) -> Result<(), PlayerError>;
@@ -146,6 +197,14 @@ pub trait Player: Send {
     fn load_subtitle_file(&self, path: impl Into<String>) -> Result<(), PlayerError>;
     fn set_audio_delay(&self, seconds: f64) -> Result<(), PlayerError>;
     fn set_subtitle_delay(&self, seconds: f64) -> Result<(), PlayerError>;
+    fn set_sub_scale(&self, scale: f64) -> Result<(), PlayerError>;
+    fn set_sub_pos(&self, pos: u32) -> Result<(), PlayerError>;
+    fn set_aspect_ratio(&self, ratio: Option<&str>) -> Result<(), PlayerError>;
+    fn set_zoom(&self, zoom: f64) -> Result<(), PlayerError>;
+    fn set_rotation(&self, degrees: i32) -> Result<(), PlayerError>;
+    fn set_ab_loop(&self, a: Option<f64>, b: Option<f64>) -> Result<(), PlayerError>;
+    fn screenshot(&self, path: impl Into<String>) -> Result<(), PlayerError>;
+    fn apply_cache_config(&self, config: CacheConfig) -> Result<(), PlayerError>;
     fn set_hwdec(&self, enabled: bool) -> Result<(), PlayerError>;
     fn set_auto_load_subtitles(&self, enabled: bool) -> Result<(), PlayerError>;
     fn refresh_tracks(&self) -> Result<(), PlayerError>;
@@ -487,8 +546,16 @@ impl Player for MpvPlayer {
         self.send(PlayerCommand::SeekRelative(seconds))
     }
 
+    fn frame_step(&self, forward: bool) -> Result<(), PlayerError> {
+        self.send(PlayerCommand::FrameStep(forward))
+    }
+
     fn set_volume(&self, volume: f64) -> Result<(), PlayerError> {
-        self.send(PlayerCommand::SetVolume(volume.clamp(0.0, 150.0)))
+        self.send(PlayerCommand::SetVolume(volume.clamp(0.0, 200.0)))
+    }
+
+    fn set_volume_max(&self, max_volume: f64) -> Result<(), PlayerError> {
+        self.send(PlayerCommand::SetVolumeMax(max_volume.clamp(100.0, 200.0)))
     }
 
     fn set_muted(&self, muted: bool) -> Result<(), PlayerError> {
@@ -517,6 +584,39 @@ impl Player for MpvPlayer {
 
     fn set_subtitle_delay(&self, seconds: f64) -> Result<(), PlayerError> {
         self.send(PlayerCommand::SetSubtitleDelay(seconds))
+    }
+
+    fn set_sub_scale(&self, scale: f64) -> Result<(), PlayerError> {
+        self.send(PlayerCommand::SetSubScale(scale.clamp(0.5, 2.5)))
+    }
+
+    fn set_sub_pos(&self, pos: u32) -> Result<(), PlayerError> {
+        self.send(PlayerCommand::SetSubPos(pos.clamp(10, 150)))
+    }
+
+    fn set_aspect_ratio(&self, ratio: Option<&str>) -> Result<(), PlayerError> {
+        self.send(PlayerCommand::SetAspectRatio(ratio.map(str::to_string)))
+    }
+
+    fn set_zoom(&self, zoom: f64) -> Result<(), PlayerError> {
+        self.send(PlayerCommand::SetZoom(zoom.clamp(-2.0, 2.0)))
+    }
+
+    fn set_rotation(&self, degrees: i32) -> Result<(), PlayerError> {
+        let normalized = degrees.rem_euclid(360);
+        self.send(PlayerCommand::SetRotation(normalized))
+    }
+
+    fn set_ab_loop(&self, a: Option<f64>, b: Option<f64>) -> Result<(), PlayerError> {
+        self.send(PlayerCommand::SetAbLoop { a, b })
+    }
+
+    fn screenshot(&self, path: impl Into<String>) -> Result<(), PlayerError> {
+        self.send(PlayerCommand::Screenshot(path.into()))
+    }
+
+    fn apply_cache_config(&self, config: CacheConfig) -> Result<(), PlayerError> {
+        self.send(PlayerCommand::ApplyCache(config))
     }
 
     fn set_hwdec(&self, enabled: bool) -> Result<(), PlayerError> {
@@ -870,7 +970,18 @@ fn run_event_loop(
                     let s = format!("{secs:.3}");
                     send_command(&api, mpv, &["seek", &s, "relative"]);
                 }
+                PlayerCommand::FrameStep(forward) => {
+                    let cmd = if forward {
+                        "frame-step"
+                    } else {
+                        "frame-back-step"
+                    };
+                    send_command(&api, mpv, &[cmd]);
+                }
                 PlayerCommand::SetVolume(vol) => set_double(&api, mpv, "volume", vol),
+                PlayerCommand::SetVolumeMax(max_vol) => {
+                    set_double(&api, mpv, "volume-max", max_vol);
+                }
                 PlayerCommand::SetMuted(muted) => set_flag(&api, mpv, "mute", muted),
                 PlayerCommand::SetSpeed(speed) => set_double(&api, mpv, "speed", speed),
                 PlayerCommand::SetAudioTrack(id) => match id {
@@ -886,6 +997,73 @@ fn run_event_loop(
                 }
                 PlayerCommand::SetAudioDelay(secs) => set_double(&api, mpv, "audio-delay", secs),
                 PlayerCommand::SetSubtitleDelay(secs) => set_double(&api, mpv, "sub-delay", secs),
+                PlayerCommand::SetSubScale(scale) => set_double(&api, mpv, "sub-scale", scale),
+                PlayerCommand::SetSubPos(pos) => set_int64(&api, mpv, "sub-pos", i64::from(pos)),
+                PlayerCommand::SetAspectRatio(ratio) => match ratio {
+                    Some(r) => set_string(&api, mpv, "video-aspect-override", &r),
+                    None => set_string(&api, mpv, "video-aspect-override", "-1"),
+                },
+                PlayerCommand::SetZoom(zoom) => set_double(&api, mpv, "video-zoom", zoom),
+                PlayerCommand::SetRotation(deg) => {
+                    set_int64(&api, mpv, "video-rotate", i64::from(deg));
+                }
+                PlayerCommand::SetAbLoop { a, b } => {
+                    match a {
+                        Some(secs) => set_double(&api, mpv, "ab-loop-a", secs),
+                        None => set_string(&api, mpv, "ab-loop-a", "no"),
+                    }
+                    match b {
+                        Some(secs) => set_double(&api, mpv, "ab-loop-b", secs),
+                        None => set_string(&api, mpv, "ab-loop-b", "no"),
+                    }
+                }
+                PlayerCommand::Screenshot(path) => {
+                    send_command(&api, mpv, &["screenshot-to-file", &path, "video"]);
+                }
+                PlayerCommand::ApplyCache(cfg) => {
+                    set_string(&api, mpv, "cache", if cfg.enabled { "yes" } else { "no" });
+                    set_string(
+                        &api,
+                        mpv,
+                        "demuxer-max-bytes",
+                        &format!("{}MiB", cfg.max_bytes_mb.clamp(16, 2048)),
+                    );
+                    set_string(
+                        &api,
+                        mpv,
+                        "demuxer-max-back-bytes",
+                        &format!("{}MiB", cfg.back_bytes_mb.clamp(8, 1024)),
+                    );
+                    set_string(
+                        &api,
+                        mpv,
+                        "demuxer-readahead-secs",
+                        &cfg.readahead_secs.clamp(1, 300).to_string(),
+                    );
+                    set_flag(&api, mpv, "cache-pause", cfg.pause_on_underrun);
+                    set_flag(&api, mpv, "cache-pause-initial", cfg.pause_initial);
+                    set_double(
+                        &api,
+                        mpv,
+                        "cache-pause-wait",
+                        cfg.pause_wait_secs.clamp(0.1, 10.0),
+                    );
+                    set_int64(
+                        &api,
+                        mpv,
+                        "network-timeout",
+                        i64::from(cfg.network_timeout_secs.clamp(3, 120)),
+                    );
+                    set_string(&api, mpv, "hr-seek", &cfg.hr_seek);
+                    let lavf = if cfg.auto_reconnect {
+                        "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5,reconnect_on_network_error=1,reconnect_on_http_error=5xx"
+                    } else {
+                        ""
+                    };
+                    set_string(&api, mpv, "stream-lavf-o", lavf);
+                    set_string(&api, mpv, "user-agent", cfg.user_agent.trim());
+                    set_string(&api, mpv, "referrer", cfg.referrer.trim());
+                }
                 PlayerCommand::SetHwdec(enabled) => {
                     set_string(&api, mpv, "hwdec", if enabled { "auto-safe" } else { "no" });
                 }
