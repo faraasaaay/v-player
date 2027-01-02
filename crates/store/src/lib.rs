@@ -61,10 +61,24 @@ impl SeekPrecision {
     }
 }
 
+pub const DEFAULT_ACCENT_COLOR: &str = "#D37918";
+
+/// Controls the home screen recent media layout.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RecentViewMode {
+    #[default]
+    Grid,
+    List,
+}
+
 /// Persisted application settings stored under `%APPDATA%\v-player\state.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
+    // Appearance
+    pub accent_color: String,
+    pub recent_view_mode: RecentViewMode,
+
     // Playback
     pub volume: f64,
     pub muted: bool,
@@ -108,6 +122,9 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            accent_color: DEFAULT_ACCENT_COLOR.to_string(),
+            recent_view_mode: RecentViewMode::Grid,
+
             volume: 100.0,
             muted: false,
             volume_max: 150.0,

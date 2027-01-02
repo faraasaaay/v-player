@@ -8,7 +8,6 @@ use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
-use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable, Icon, Sizable, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
@@ -23,13 +22,15 @@ use image::{Frame, RgbaImage};
 use smallvec::SmallVec;
 use v_player_core::{CacheConfig, MpvPlayer, Player, PlayerEvent, TrackInfo, TrackKind};
 use v_player_store::{
-    AppSettings, CachePreset, RecentItem, SeekPrecision, SleepMode, Store, is_stream_url,
-    now_unix_secs,
+    AppSettings, CachePreset, DEFAULT_ACCENT_COLOR, RecentItem, RecentViewMode, SeekPrecision,
+    SleepMode, Store, is_stream_url, now_unix_secs,
 };
 use v_player_surface::{CpuFrame, SurfaceBackend};
 
 use crate::sleep_guard::{SleepGuard, system_animations_enabled};
-use crate::theme::PlayerPalette;
+use crate::theme::{
+    ACCENT_SWATCHES, PlayerPalette, apply_player_theme, format_hex_rgb, parse_hex_rgb,
+};
 use crate::updater::{UpdateState, Updater};
 
 actions!(
@@ -109,7 +110,15 @@ enum SettingsTab {
     Playback,
     Subtitles,
     Cache,
+    Shortcuts,
     About,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HomeSection {
+    Home,
+    Files,
+    Streams,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,13 +130,6 @@ enum ActiveMenu {
     Video,
     Info,
     Shortcuts,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RecentFilter {
-    All,
-    Files,
-    Streams,
 }
 
 struct HudOverlay {
@@ -163,10 +165,14 @@ pub struct PlayerView {
     sleep_guard: SleepGuard,
     reduce_motion: bool,
     screen: AppScreen,
+    home_section: HomeSection,
+    stream_modal_open: bool,
     settings_tab: SettingsTab,
     settings_return_screen: AppScreen,
-    recent_filter: RecentFilter,
+    settings_query: String,
+    shortcuts_query: String,
     recent_query: String,
+    accent_hex_error: Option<&'static str>,
     confirm_clear_history: bool,
 
     player: Option<MpvPlayer>,
@@ -232,9 +238,13 @@ pub struct PlayerView {
 
     url_input: Entity<InputState>,
     recent_search_input: Entity<InputState>,
+    settings_search_input: Entity<InputState>,
+    shortcuts_search_input: Entity<InputState>,
+    accent_hex_input: Entity<InputState>,
     user_agent_input: Entity<InputState>,
     referrer_input: Entity<InputState>,
     volume_slider: Entity<SliderState>,
+    _volume_slider_sub: Subscription,
     focus_handle: FocusHandle,
 
     _subscriptions: Vec<Subscription>,
@@ -258,10 +268,19 @@ impl PlayerView {
 
         let url_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Paste a stream URL or local file path and press Enter")
+                .placeholder("e.g., https://example.com/stream.m3u8 or C:\\path\\video.mp4")
         });
         let recent_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search recent…"));
+        let settings_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search settings…"));
+        let shortcuts_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search shortcuts…"));
+        let accent_hex_input = cx.new(|cx| {
+            let mut st = InputState::new(window, cx).placeholder("#D37918");
+            st.set_value(settings.accent_color.clone(), window, cx);
+            st
+        });
         let user_agent_input = cx.new(|cx| {
             let mut st = InputState::new(window, cx).placeholder("Default libmpv User-Agent");
             if !settings.user_agent.is_empty() {
@@ -332,6 +351,53 @@ impl PlayerView {
             },
         ));
         subscriptions.push(cx.subscribe(
+            &settings_search_input,
+            |this, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change | InputEvent::PressEnter { .. }) {
+                    this.settings_query = input.read(cx).value().trim().to_string();
+                    cx.notify();
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &shortcuts_search_input,
+            |this, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change | InputEvent::PressEnter { .. }) {
+                    this.shortcuts_query = input.read(cx).value().trim().to_string();
+                    cx.notify();
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &accent_hex_input,
+            |this, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    let raw = input.read(cx).value().trim().to_string();
+                    if let Some(parsed) = parse_hex_rgb(&raw) {
+                        let normalized = format_hex_rgb(parsed);
+                        this.accent_hex_error = None;
+                        this.store.settings_mut().accent_color = normalized.clone();
+                        let _ = this.store.save();
+                        apply_player_theme(&normalized, cx);
+                        cx.notify();
+                    } else if !raw.is_empty() {
+                        this.accent_hex_error = Some("Enter a 3- or 6-digit hex color (#RRGGBB).");
+                        cx.notify();
+                    }
+                } else if matches!(event, InputEvent::Change) {
+                    let raw = input.read(cx).value().trim().to_string();
+                    if let Some(parsed) = parse_hex_rgb(&raw) {
+                        let normalized = format_hex_rgb(parsed);
+                        this.accent_hex_error = None;
+                        this.store.settings_mut().accent_color = normalized.clone();
+                        let _ = this.store.save();
+                        apply_player_theme(&normalized, cx);
+                        cx.notify();
+                    }
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe(
             &user_agent_input,
             |this, input, event: &InputEvent, cx| {
                 if matches!(
@@ -356,28 +422,26 @@ impl PlayerView {
                 }
             }),
         );
-        subscriptions.push(
-            cx.subscribe(&volume_slider, |this, _, event: &SliderEvent, cx| {
-                let (SliderEvent::Change(val) | SliderEvent::Release(val)) = event;
-                let next = f64::from(val.start());
-                this.volume = next;
-                if next > 0.0 && this.muted {
-                    this.muted = false;
-                    if let Some(player) = &this.player {
-                        let _ = player.set_muted(false);
-                    }
-                }
+        let volume_slider_sub = cx.subscribe(&volume_slider, |this, _, event: &SliderEvent, cx| {
+            let (SliderEvent::Change(val) | SliderEvent::Release(val)) = event;
+            let next = f64::from(val.start());
+            this.volume = next;
+            if next > 0.0 && this.muted {
+                this.muted = false;
                 if let Some(player) = &this.player {
-                    let _ = player.set_volume(next);
+                    let _ = player.set_muted(false);
                 }
-                this.store.settings_mut().volume = next;
-                this.store.settings_mut().muted = this.muted;
-                if matches!(event, SliderEvent::Release(_)) {
-                    let _ = this.store.save();
-                }
-                cx.notify();
-            }),
-        );
+            }
+            if let Some(player) = &this.player {
+                let _ = player.set_volume(next);
+            }
+            this.store.settings_mut().volume = next;
+            this.store.settings_mut().muted = this.muted;
+            if matches!(event, SliderEvent::Release(_)) {
+                let _ = this.store.save();
+            }
+            cx.notify();
+        });
 
         let poll_task = cx.spawn(async move |weak, cx| {
             loop {
@@ -401,10 +465,14 @@ impl PlayerView {
             sleep_guard: SleepGuard::new(),
             reduce_motion,
             screen: AppScreen::Home,
+            home_section: HomeSection::Home,
+            stream_modal_open: false,
             settings_tab: SettingsTab::General,
             settings_return_screen: AppScreen::Home,
-            recent_filter: RecentFilter::All,
+            settings_query: String::new(),
+            shortcuts_query: String::new(),
             recent_query: String::new(),
+            accent_hex_error: None,
             confirm_clear_history: false,
             player,
             backend,
@@ -465,9 +533,13 @@ impl PlayerView {
             started_at: now,
             url_input,
             recent_search_input,
+            settings_search_input,
+            shortcuts_search_input,
+            accent_hex_input,
             user_agent_input,
             referrer_input,
             volume_slider,
+            _volume_slider_sub: volume_slider_sub,
             focus_handle,
             _subscriptions: subscriptions,
             _poll_task: poll_task,
@@ -813,6 +885,7 @@ impl PlayerView {
         };
 
         self.store.record_recent(&trimmed, &label);
+        self.stream_modal_open = false;
         self.current_source = Some(trimmed.clone());
         self.is_stream = is_stream;
         self.title = Some(SharedString::from(label));
@@ -1374,7 +1447,9 @@ impl PlayerView {
     }
 
     fn on_handle_escape(&mut self, _: &HandleEscape, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_menu.is_some() {
+        if self.stream_modal_open {
+            self.close_stream_modal(window, cx);
+        } else if self.active_menu.is_some() {
             self.active_menu = None;
             cx.notify();
         } else if window.is_fullscreen() {
@@ -1390,12 +1465,7 @@ impl PlayerView {
     }
 
     fn on_focus_url(&mut self, _: &FocusUrl, window: &mut Window, cx: &mut Context<Self>) {
-        if self.screen != AppScreen::Home {
-            self.return_to_home(cx);
-        }
-        self.url_input.update(cx, |input, cx| {
-            input.focus(window, cx);
-        });
+        self.open_stream_modal(window, cx);
     }
 
     fn on_open_settings(&mut self, _: &OpenSettings, _: &mut Window, cx: &mut Context<Self>) {
@@ -1477,6 +1547,75 @@ impl PlayerView {
         }
     }
 
+    fn palette(&self) -> PlayerPalette {
+        PlayerPalette::from_accent(&self.store.settings().accent_color)
+    }
+
+    fn set_accent_color(&mut self, hex: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(parsed) = parse_hex_rgb(hex) else {
+            return;
+        };
+        let normalized = format_hex_rgb(parsed);
+        self.accent_hex_error = None;
+        self.store.settings_mut().accent_color = normalized.clone();
+        let _ = self.store.save();
+        self.accent_hex_input.update(cx, |inp, cx| {
+            inp.set_value(normalized.clone(), window, cx);
+        });
+        apply_player_theme(&normalized, cx);
+        cx.notify();
+    }
+
+    fn rebuild_volume_slider(&mut self, max_v: f64, cx: &mut Context<Self>) {
+        let clamped_max = max_v.clamp(100.0, 200.0);
+        let clamped_vol = self.volume.clamp(0.0, clamped_max);
+        self.volume = clamped_vol;
+        let slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(clamped_max as f32)
+                .step(1.0)
+                .default_value(clamped_vol as f32)
+        });
+        let sub = cx.subscribe(&slider, |this, _, event: &SliderEvent, cx| {
+            let (SliderEvent::Change(val) | SliderEvent::Release(val)) = event;
+            let next = f64::from(val.start());
+            this.volume = next;
+            if next > 0.0 && this.muted {
+                this.muted = false;
+                if let Some(player) = &this.player {
+                    let _ = player.set_muted(false);
+                }
+            }
+            if let Some(player) = &this.player {
+                let _ = player.set_volume(next);
+            }
+            this.store.settings_mut().volume = next;
+            this.store.settings_mut().muted = this.muted;
+            if matches!(event, SliderEvent::Release(_)) {
+                let _ = this.store.save();
+            }
+            cx.notify();
+        });
+        self.volume_slider = slider;
+        self._volume_slider_sub = sub;
+    }
+
+    fn open_stream_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_menu = None;
+        self.stream_modal_open = true;
+        self.url_input.update(cx, |inp, cx| {
+            inp.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn close_stream_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stream_modal_open = false;
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
     fn popover_anim(&self) -> (f32, Pixels) {
         if self.reduce_motion {
             return (1.0, px(0.));
@@ -1495,16 +1634,16 @@ impl PlayerView {
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let palette = PlayerPalette::default();
+        let palette = self.palette();
         div()
             .id(id)
             .size(px(34.))
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(8.))
+            .rounded(px(7.))
             .cursor_pointer()
-            .when(active, |s| s.bg(palette.downloaded.opacity(0.24)))
+            .when(active, |s| s.bg(palette.accent_bg))
             .hover(|s| s.bg(palette.raised))
             .active(|s| s.bg(palette.track))
             .tooltip(move |window, cx| Tooltip::new(tooltip_text).build(window, cx))
@@ -1513,9 +1652,9 @@ impl PlayerView {
                 on_click(this, window, cx);
             }))
             .child(Icon::new(icon).size(px(18.)).text_color(if active {
-                palette.downloaded
+                palette.accent
             } else {
-                palette.text.opacity(0.92)
+                palette.body_text
             }))
     }
 
@@ -1524,7 +1663,7 @@ impl PlayerView {
         menu: ActiveMenu,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let palette = PlayerPalette::default();
+        let palette = self.palette();
         let (opacity, slide_y) = self.popover_anim();
         let audio_tracks: Vec<TrackInfo> = self
             .tracks
@@ -1595,10 +1734,10 @@ impl PlayerView {
             .max_h(px(420.))
             .mt(slide_y)
             .opacity(opacity)
-            .rounded(px(12.))
-            .bg(palette.panel.opacity(0.97))
+            .rounded(px(10.))
+            .bg(palette.popover.opacity(0.97))
             .border_1()
-            .border_color(palette.panel_border)
+            .border_color(palette.border_bright)
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
@@ -1703,14 +1842,14 @@ impl PlayerView {
                                         FontWeight::NORMAL
                                     })
                                     .bg(if selected {
-                                        palette.downloaded.opacity(0.28)
+                                        palette.accent_bg
                                     } else {
                                         palette.raised
                                     })
                                     .text_color(if selected {
-                                        palette.played
+                                        palette.accent
                                     } else {
-                                        palette.text
+                                        palette.body_text
                                     })
                                     .hover(|s| s.bg(palette.track))
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1755,14 +1894,14 @@ impl PlayerView {
                                         .justify_center()
                                         .text_size(px(12.))
                                         .bg(if (speed - 1.0).abs() < 0.01 {
-                                            palette.window_bg
+                                            palette.window_deep
                                         } else {
-                                            palette.downloaded.opacity(0.22)
+                                            palette.accent_bg
                                         })
                                         .text_color(if (speed - 1.0).abs() < 0.01 {
                                             palette.secondary_text
                                         } else {
-                                            palette.played
+                                            palette.accent
                                         })
                                         .hover(|s| s.bg(palette.track))
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -2094,6 +2233,16 @@ impl PlayerView {
                                     }),
                                 ))
                                 .child(menu_row(
+                                    "menu-open-stream",
+                                    LucideIcon::Globe,
+                                    "Open network stream…",
+                                    "Ctrl+L",
+                                    palette,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.open_stream_modal(window, cx);
+                                    }),
+                                ))
+                                .child(menu_row(
                                     "menu-settings",
                                     LucideIcon::Settings,
                                     "Settings",
@@ -2293,13 +2442,13 @@ impl PlayerView {
                         )
                     })
                     .when(menu == ActiveMenu::Shortcuts, |el| {
-                        el.child(shortcuts_list(palette))
+                        el.child(shortcuts_list(palette, ""))
                     }),
             )
     }
 
     fn render_update_pill(&mut self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let palette = PlayerPalette::default();
+        let palette = self.palette();
         match &self.update_state {
             UpdateState::Available { version } => {
                 let label = format!("Update v{version}");
@@ -2312,12 +2461,12 @@ impl PlayerView {
                         .flex_shrink_0()
                         .items_center()
                         .rounded(px(6.))
-                        .bg(palette.downloaded.opacity(0.22))
+                        .bg(palette.accent_bg)
                         .border_1()
-                        .border_color(palette.downloaded)
+                        .border_color(palette.accent.opacity(0.6))
                         .text_size(px(12.))
                         .text_color(palette.text)
-                        .hover(|s| s.bg(palette.downloaded.opacity(0.35)))
+                        .hover(|s| s.bg(palette.accent.opacity(0.28)))
                         .cursor_pointer()
                         .on_mouse_down(MouseButton::Left, |_, window, cx| {
                             window.prevent_default();
@@ -2330,7 +2479,7 @@ impl PlayerView {
                         .child(
                             Icon::new(LucideIcon::Download)
                                 .size(px(12.))
-                                .text_color(palette.downloaded),
+                                .text_color(palette.accent),
                         )
                         .child(label),
                 )
@@ -2350,7 +2499,7 @@ impl PlayerView {
                     .child(
                         Icon::new(LucideIcon::LoaderCircle)
                             .size(px(12.))
-                            .text_color(palette.downloaded),
+                            .text_color(palette.accent),
                     )
                     .child(format!("Downloading v{version} ({progress}%)")),
             ),
@@ -2363,42 +2512,208 @@ impl PlayerView {
                     .flex_shrink_0()
                     .items_center()
                     .rounded(px(6.))
-                    .bg(palette.downloaded)
+                    .bg(palette.accent)
                     .text_size(px(12.))
-                    .text_color(palette.played)
+                    .text_color(palette.accent_fg)
                     .child(format!("Restarting for v{version}…")),
             ),
             _ => None,
         }
     }
 
+    fn render_stream_modal(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = self.palette();
+        div()
+            .id("stream-modal-backdrop")
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .bg(palette.video_surround.opacity(0.68))
+            .flex()
+            .items_center()
+            .justify_center()
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.close_stream_modal(window, cx);
+                }),
+            )
+            .child(
+                v_flex()
+                    .id("stream-modal-dialog")
+                    .w_full()
+                    .max_w(px(560.))
+                    .mx_6()
+                    .rounded(px(12.))
+                    .bg(palette.popover)
+                    .border_1()
+                    .border_color(palette.border_bright)
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .px_5()
+                            .py_3p5()
+                            .items_center()
+                            .justify_between()
+                            .border_b_1()
+                            .border_color(palette.panel_border)
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        Icon::new(LucideIcon::Globe)
+                                            .size(px(15.))
+                                            .text_color(palette.accent),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(14.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(palette.text)
+                                            .child("Open Network Stream"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("close-stream-modal")
+                                    .size(px(26.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(6.))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(palette.raised))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_stream_modal(window, cx);
+                                    }))
+                                    .child(
+                                        Icon::new(LucideIcon::X)
+                                            .size(px(14.))
+                                            .text_color(palette.secondary_text),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .p_5()
+                            .gap_3()
+                            .child(
+                                v_flex()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(palette.text)
+                                            .child("Network URL"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(palette.secondary_text)
+                                            .child("Paste an HTTP(S), HLS (.m3u8), RTSP, or local file path and press Enter."),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .p_2()
+                                    .rounded(px(8.))
+                                    .bg(palette.window_deep)
+                                    .border_1()
+                                    .border_color(palette.panel_border)
+                                    .child(Input::new(&self.url_input)),
+                            )
+                            .child(
+                                h_flex().gap_2().items_center().child(
+                                    Button::new("modal-paste-play")
+                                        .small()
+                                        .label("Paste & play")
+                                        .icon(
+                                            Icon::new(LucideIcon::ClipboardPaste)
+                                                .size(px(13.))
+                                                .text_color(palette.text),
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.paste_and_play(cx);
+                                        })),
+                                ),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .px_5()
+                            .py_3p5()
+                            .items_center()
+                            .justify_between()
+                            .border_t_1()
+                            .border_color(palette.panel_border)
+                            .child(
+                                Button::new("cancel-stream-modal")
+                                    .small()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_stream_modal(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("play-stream-modal")
+                                    .small()
+                                    .primary()
+                                    .label("Play stream")
+                                    .icon(
+                                        Icon::new(LucideIcon::Play)
+                                            .size(px(13.))
+                                            .text_color(palette.accent_fg),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let value =
+                                            this.url_input.read(cx).value().trim().to_string();
+                                        if !value.is_empty() {
+                                            this.open_source(value, cx);
+                                        }
+                                    })),
+                            ),
+                    ),
+            )
+    }
+
     fn render_start_screen(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = PlayerPalette::default();
+        let palette = self.palette();
+        let section = self.home_section;
+        let view_mode = self.store.settings().recent_view_mode;
         let all_recent = self.store.recent().to_vec();
-        let has_files = all_recent.iter().any(|r| !r.is_stream);
-        let has_streams = all_recent.iter().any(|r| r.is_stream);
-        let show_filters = has_files && has_streams;
-        let show_search = all_recent.len() > 5;
-        let filter = self.recent_filter;
         let query = self.recent_query.to_ascii_lowercase();
 
-        let continue_items: Vec<RecentItem> = all_recent
-            .iter()
-            .filter(|item| {
-                let near_end =
-                    item.duration_secs > 10.0 && item.position_secs >= item.duration_secs - 5.0;
-                item.position_secs > 5.0 && !near_end
-            })
-            .take(3)
-            .cloned()
-            .collect();
+        let continue_items: Vec<RecentItem> = if section == HomeSection::Home && query.is_empty() {
+            all_recent
+                .iter()
+                .filter(|item| {
+                    let near_end =
+                        item.duration_secs > 10.0 && item.position_secs >= item.duration_secs - 5.0;
+                    item.position_secs > 5.0 && !near_end
+                })
+                .take(4)
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         let filtered_recent: Vec<RecentItem> = all_recent
             .into_iter()
-            .filter(|r| match filter {
-                RecentFilter::All => true,
-                RecentFilter::Files => !r.is_stream,
-                RecentFilter::Streams => r.is_stream,
+            .filter(|r| match section {
+                HomeSection::Home => true,
+                HomeSection::Files => !r.is_stream,
+                HomeSection::Streams => r.is_stream,
             })
             .filter(|r| {
                 if query.is_empty() {
@@ -2410,284 +2725,478 @@ impl PlayerView {
             })
             .collect();
 
+        let section_title = match section {
+            HomeSection::Home => "Home",
+            HomeSection::Files => "Local Files",
+            HomeSection::Streams => "Network Streams",
+        };
+        let item_count = filtered_recent.len();
         let version = env!("CARGO_PKG_VERSION");
         let now = now_unix_secs();
         let update_hint = match &self.update_state {
-            UpdateState::Available { version: next } => format!(" · Update v{next} available"),
-            UpdateState::UpToDate => " · Up to date".to_string(),
+            UpdateState::Available { version: next } => format!(" · Update v{next}"),
             _ => String::new(),
         };
 
-        v_flex()
-            .id("home-scroll")
+        h_flex()
             .size_full()
-            .overflow_y_scroll()
             .bg(palette.window_bg)
-            .px_8()
-            .py_8()
-            .items_center()
+            // Figma-style left navigation rail
             .child(
                 v_flex()
-                    .w_full()
-                    .max_w(px(780.))
-                    .gap_6()
-                    // Header
+                    .w(px(208.))
+                    .h_full()
+                    .flex_shrink_0()
+                    .bg(palette.sidebar_bg)
+                    .border_r_1()
+                    .border_color(palette.panel_border)
+                    .p_3()
+                    .justify_between()
                     .child(
                         v_flex()
-                            .gap_1p5()
+                            .gap_1()
                             .child(
                                 h_flex()
+                                    .px_2p5()
+                                    .py_2()
+                                    .mb_1()
+                                    .gap_2p5()
                                     .items_center()
-                                    .justify_between()
                                     .child(
-                                        h_flex()
+                                        div()
+                                            .size(px(26.))
+                                            .rounded(px(7.))
+                                            .bg(palette.accent_bg)
+                                            .border_1()
+                                            .border_color(palette.accent.opacity(0.45))
+                                            .flex()
                                             .items_center()
-                                            .gap_3()
+                                            .justify_center()
                                             .child(
-                                                div()
-                                                    .size(px(38.))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .rounded(px(10.))
-                                                    .bg(palette.panel)
-                                                    .border_1()
-                                                    .border_color(palette.panel_border)
-                                                    .child(
-                                                        Icon::new(LucideIcon::Film)
-                                                            .size(px(19.))
-                                                            .text_color(palette.text),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(22.))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(palette.text)
-                                                    .child("v-player"),
+                                                Icon::new(LucideIcon::Film)
+                                                    .size(px(14.))
+                                                    .text_color(palette.accent),
                                             ),
                                     )
-                                    .when(self.current_source.is_some(), |row| {
-                                        row.child(
-                                            Button::new("resume-current")
-                                                .small()
-                                                .label("Back to playback")
-                                                .icon(
-                                                    Icon::new(LucideIcon::Play)
-                                                        .size(px(12.))
-                                                        .text_color(palette.text),
-                                                )
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.screen = AppScreen::Player;
-                                                    cx.notify();
-                                                })),
-                                        )
-                                    }),
+                                    .child(
+                                        div()
+                                            .text_size(px(14.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(palette.text)
+                                            .child("v-player"),
+                                    ),
                             )
+                            .child(sidebar_nav_item(
+                                "nav-home",
+                                LucideIcon::House,
+                                "Home",
+                                section == HomeSection::Home,
+                                palette,
+                                cx.listener(|this, _, _, cx| {
+                                    this.home_section = HomeSection::Home;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(sidebar_nav_item(
+                                "nav-files",
+                                LucideIcon::Folder,
+                                "Files",
+                                section == HomeSection::Files,
+                                palette,
+                                cx.listener(|this, _, _, cx| {
+                                    this.home_section = HomeSection::Files;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(sidebar_nav_item(
+                                "nav-streams",
+                                LucideIcon::Globe,
+                                "Network",
+                                section == HomeSection::Streams,
+                                palette,
+                                cx.listener(|this, _, _, cx| {
+                                    this.home_section = HomeSection::Streams;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(div().my_2().h(px(1.)).bg(palette.panel_border))
+                            .child(sidebar_nav_item(
+                                "nav-open-file",
+                                LucideIcon::FolderPlus,
+                                "Open file…",
+                                false,
+                                palette,
+                                cx.listener(|this, _, _, cx| {
+                                    this.prompt_open_file(cx);
+                                }),
+                            ))
+                            .child(sidebar_nav_item(
+                                "nav-open-stream",
+                                LucideIcon::Link,
+                                "Open stream…",
+                                false,
+                                palette,
+                                cx.listener(|this, _, window, cx| {
+                                    this.open_stream_modal(window, cx);
+                                }),
+                            ))
+                            .child(sidebar_nav_item(
+                                "nav-paste-play",
+                                LucideIcon::ClipboardPaste,
+                                "Paste & play",
+                                false,
+                                palette,
+                                cx.listener(|this, _, _, cx| {
+                                    this.paste_and_play(cx);
+                                }),
+                            )),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(palette.panel_border)
+                            .when(self.current_source.is_some(), |col| {
+                                col.child(sidebar_nav_item(
+                                    "resume-current",
+                                    LucideIcon::Play,
+                                    "Back to playback",
+                                    false,
+                                    palette,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.screen = AppScreen::Player;
+                                        cx.notify();
+                                    }),
+                                ))
+                            })
+                            .child(sidebar_nav_item(
+                                "nav-settings",
+                                LucideIcon::Settings,
+                                "Settings",
+                                false,
+                                palette,
+                                cx.listener(|this, _, _, cx| {
+                                    this.open_settings(SettingsTab::General, cx);
+                                }),
+                            ))
                             .child(
                                 div()
-                                    .text_size(px(13.))
-                                    .text_color(palette.secondary_text)
-                                    .child("Drop a video anywhere, paste a stream URL, or pick up where you left off."),
+                                    .id("footer-version-link")
+                                    .px_2p5()
+                                    .pt_1p5()
+                                    .cursor_pointer()
+                                    .text_size(px(11.))
+                                    .text_color(palette.tertiary_text)
+                                    .hover(|s| s.text_color(palette.secondary_text))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_settings(SettingsTab::About, cx);
+                                    }))
+                                    .child(format!("v{version}{update_hint}")),
                             ),
-                    )
-                    // Primary input bar
+                    ),
+            )
+            // Main content area
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    // Top action bar matching Figma's Home / Folder header
                     .child(
                         h_flex()
                             .w_full()
-                            .gap_2()
+                            .h(px(52.))
+                            .flex_shrink_0()
+                            .px_6()
+                            .gap_3()
                             .items_center()
-                            .child(div().flex_1().min_w_0().child(Input::new(&self.url_input)))
+                            .justify_between()
+                            .border_b_1()
+                            .border_color(palette.panel_border)
                             .child(
-                                Button::new("paste-play-btn")
-                                    .label("Paste & play")
-                                    .icon(
-                                        Icon::new(LucideIcon::ClipboardPaste)
-                                            .size(px(15.))
-                                            .text_color(palette.text),
+                                h_flex()
+                                    .gap_2p5()
+                                    .items_center()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(px(15.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(palette.text)
+                                            .child(section_title),
                                     )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.paste_and_play(cx);
-                                    })),
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(palette.tertiary_text)
+                                            .child(format!(
+                                                "{item_count} {}",
+                                                if item_count == 1 { "item" } else { "items" }
+                                            )),
+                                    ),
                             )
                             .child(
-                                Button::new("open-file-start")
-                                    .primary()
-                                    .label("Open file")
-                                    .icon(
-                                        Icon::new(LucideIcon::FolderOpen)
-                                            .size(px(15.))
-                                            .text_color(palette.played),
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .flex_shrink_0()
+                                    .child(
+                                        div()
+                                            .w(px(210.))
+                                            .child(Input::new(&self.recent_search_input)),
                                     )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.prompt_open_file(cx);
-                                    })),
-                            ),
-                    )
-                    // Continue watching shelf
-                    .when(!continue_items.is_empty(), |col| {
-                        col.child(
-                            v_flex()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_size(px(13.))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(palette.text)
-                                        .child("Continue watching"),
-                                )
-                                .child(h_flex().w_full().gap_3().children(
-                                    continue_items.into_iter().map(|item| {
-                                        let id = ElementId::Name(SharedString::from(format!(
-                                            "continue-{}",
-                                            item.source
-                                        )));
-                                        let source_open = item.source.clone();
-                                        let ratio = if item.duration_secs > 0.0 {
-                                            (item.position_secs / item.duration_secs)
-                                                .clamp(0.0, 1.0)
-                                                as f32
-                                        } else {
-                                            0.0
-                                        };
-                                        let meta = if item.duration_secs > item.position_secs {
-                                            format!(
-                                                "{} left",
-                                                format_time(item.duration_secs - item.position_secs)
-                                            )
-                                        } else {
-                                            format!("At {}", format_time(item.position_secs))
-                                        };
-                                        v_flex()
-                                            .id(id)
-                                            .flex_1()
-                                            .min_w_0()
-                                            .p_3()
-                                            .gap_2()
-                                            .rounded(px(10.))
-                                            .bg(palette.panel)
+                                    .child(
+                                        h_flex()
+                                            .p_0p5()
+                                            .rounded(px(6.))
+                                            .bg(palette.window_deep)
                                             .border_1()
                                             .border_color(palette.panel_border)
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(palette.raised))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.open_source(source_open.clone(), cx);
-                                            }))
                                             .child(
-                                                h_flex()
-                                                    .gap_2()
+                                                div()
+                                                    .id("view-mode-grid")
+                                                    .size(px(26.))
+                                                    .rounded(px(4.))
+                                                    .cursor_pointer()
+                                                    .flex()
                                                     .items_center()
-                                                    .justify_between()
+                                                    .justify_center()
+                                                    .bg(if view_mode == RecentViewMode::Grid {
+                                                        palette.raised
+                                                    } else {
+                                                        gpui_kit::transparent_black()
+                                                    })
+                                                    .tooltip(|window, cx| {
+                                                        Tooltip::new("Grid view").build(window, cx)
+                                                    })
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.update_settings(
+                                                            |s| {
+                                                                s.recent_view_mode =
+                                                                    RecentViewMode::Grid
+                                                            },
+                                                            cx,
+                                                        );
+                                                    }))
                                                     .child(
-                                                        Icon::new(if item.is_stream {
-                                                            LucideIcon::Globe
-                                                        } else {
-                                                            LucideIcon::Film
-                                                        })
-                                                        .size(px(14.))
-                                                        .text_color(if item.is_stream {
-                                                            palette.downloaded
-                                                        } else {
-                                                            palette.secondary_text
-                                                        }),
+                                                        Icon::new(LucideIcon::LayoutGrid)
+                                                            .size(px(14.))
+                                                            .text_color(
+                                                                if view_mode == RecentViewMode::Grid
+                                                                {
+                                                                    palette.accent
+                                                                } else {
+                                                                    palette.secondary_text
+                                                                },
+                                                            ),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("view-mode-list")
+                                                    .size(px(26.))
+                                                    .rounded(px(4.))
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .bg(if view_mode == RecentViewMode::List {
+                                                        palette.raised
+                                                    } else {
+                                                        gpui_kit::transparent_black()
+                                                    })
+                                                    .tooltip(|window, cx| {
+                                                        Tooltip::new("List view").build(window, cx)
+                                                    })
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.update_settings(
+                                                            |s| {
+                                                                s.recent_view_mode =
+                                                                    RecentViewMode::List
+                                                            },
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .child(
+                                                        Icon::new(LucideIcon::List)
+                                                            .size(px(14.))
+                                                            .text_color(
+                                                                if view_mode == RecentViewMode::List
+                                                                {
+                                                                    palette.accent
+                                                                } else {
+                                                                    palette.secondary_text
+                                                                },
+                                                            ),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        Button::new("open-file-start")
+                                            .small()
+                                            .primary()
+                                            .label("Open file")
+                                            .icon(
+                                                Icon::new(LucideIcon::Plus)
+                                                    .size(px(14.))
+                                                    .text_color(palette.accent_fg),
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.prompt_open_file(cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                    // Scrollable body
+                    .child(
+                        v_flex()
+                            .id("home-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_y_scroll()
+                            .px_6()
+                            .py_5()
+                            .gap_6()
+                            // Continue watching shelf
+                            .when(!continue_items.is_empty(), |col| {
+                                col.child(
+                                    v_flex()
+                                        .gap_3()
+                                        .child(
+                                            div()
+                                                .text_size(px(15.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(palette.text)
+                                                .child("Continue Watching"),
+                                        )
+                                        .child(h_flex().w_full().gap_3().flex_wrap().children(
+                                            continue_items.into_iter().map(|item| {
+                                                let id = ElementId::Name(SharedString::from(
+                                                    format!("continue-{}", item.source),
+                                                ));
+                                                let source_open = item.source.clone();
+                                                let ratio = if item.duration_secs > 0.0 {
+                                                    (item.position_secs / item.duration_secs)
+                                                        .clamp(0.0, 1.0)
+                                                        as f32
+                                                } else {
+                                                    0.0
+                                                };
+                                                let meta = if item.duration_secs > item.position_secs
+                                                {
+                                                    format!(
+                                                        "{} left",
+                                                        format_time(
+                                                            item.duration_secs - item.position_secs
+                                                        )
+                                                    )
+                                                } else {
+                                                    format!("At {}", format_time(item.position_secs))
+                                                };
+                                                v_flex()
+                                                    .id(id)
+                                                    .w(px(220.))
+                                                    .gap_2()
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.open_source(source_open.clone(), cx);
+                                                    }))
+                                                    .child(
+                                                        div()
+                                                            .w_full()
+                                                            .h(px(118.))
+                                                            .rounded(px(10.))
+                                                            .overflow_hidden()
+                                                            .relative()
+                                                            .bg(palette.window_deep)
+                                                            .border_1()
+                                                            .border_color(palette.panel_border)
+                                                            .hover(|s| {
+                                                                s.border_color(
+                                                                    palette.border_bright,
+                                                                )
+                                                            })
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .child(
+                                                                Icon::new(if item.is_stream {
+                                                                    LucideIcon::Globe
+                                                                } else {
+                                                                    LucideIcon::Play
+                                                                })
+                                                                .size(px(24.))
+                                                                .text_color(if item.is_stream {
+                                                                    palette.downloaded.opacity(0.8)
+                                                                } else {
+                                                                    palette.tertiary_text
+                                                                }),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .absolute()
+                                                                    .top_2()
+                                                                    .right_2()
+                                                                    .px_1p5()
+                                                                    .py_0p5()
+                                                                    .rounded(px(4.))
+                                                                    .bg(palette
+                                                                        .video_surround
+                                                                        .opacity(0.78))
+                                                                    .text_size(px(10.))
+                                                                    .text_color(
+                                                                        palette.secondary_text,
+                                                                    )
+                                                                    .child(meta),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .absolute()
+                                                                    .left_0()
+                                                                    .right_0()
+                                                                    .bottom_0()
+                                                                    .h(px(3.))
+                                                                    .bg(palette.track)
+                                                                    .child(
+                                                                        div()
+                                                                            .h_full()
+                                                                            .w(relative(ratio))
+                                                                            .bg(palette.accent),
+                                                                    ),
+                                                            ),
                                                     )
                                                     .child(
                                                         div()
-                                                            .text_size(px(11.))
-                                                            .text_color(palette.secondary_text)
-                                                            .child(meta),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(13.))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(palette.text)
-                                                    .truncate()
-                                                    .child(item.title),
-                                            )
-                                            .child(
-                                                div()
-                                                    .w_full()
-                                                    .h(px(3.))
-                                                    .rounded_full()
-                                                    .bg(palette.track)
-                                                    .child(
-                                                        div()
-                                                            .h_full()
-                                                            .w(relative(ratio))
-                                                            .rounded_full()
-                                                            .bg(palette.played),
-                                                    ),
-                                            )
-                                    }),
-                                )),
-                        )
-                    })
-                    // Recent list
-                    .child(
-                        v_flex()
-                            .gap_2()
+                                                            .text_size(px(13.))
+                                                            .text_color(palette.body_text)
+                                                            .truncate()
+                                                            .child(item.title),
+                                                    )
+                                            }),
+                                        )),
+                                )
+                            })
+                            // Recent section
                             .child(
-                                h_flex()
-                                    .items_center()
-                                    .justify_between()
+                                v_flex()
                                     .gap_3()
                                     .child(
                                         h_flex()
                                             .items_center()
-                                            .gap_2()
+                                            .justify_between()
                                             .child(
                                                 div()
-                                                    .text_size(px(13.))
+                                                    .text_size(px(15.))
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(palette.text)
-                                                    .child("Recent"),
+                                                    .child(match section {
+                                                        HomeSection::Home => "Recent",
+                                                        HomeSection::Files => "Recent Files",
+                                                        HomeSection::Streams => "Recent Streams",
+                                                    }),
                                             )
-                                            .when(show_filters, |row| {
-                                                row.child(filter_chip(
-                                                    "filter-all",
-                                                    "All",
-                                                    filter == RecentFilter::All,
-                                                    palette,
-                                                    cx.listener(|this, _, _, cx| {
-                                                        this.recent_filter = RecentFilter::All;
-                                                        cx.notify();
-                                                    }),
-                                                ))
-                                                .child(filter_chip(
-                                                    "filter-files",
-                                                    "Files",
-                                                    filter == RecentFilter::Files,
-                                                    palette,
-                                                    cx.listener(|this, _, _, cx| {
-                                                        this.recent_filter = RecentFilter::Files;
-                                                        cx.notify();
-                                                    }),
-                                                ))
-                                                .child(filter_chip(
-                                                    "filter-streams",
-                                                    "Streams",
-                                                    filter == RecentFilter::Streams,
-                                                    palette,
-                                                    cx.listener(|this, _, _, cx| {
-                                                        this.recent_filter = RecentFilter::Streams;
-                                                        cx.notify();
-                                                    }),
-                                                ))
-                                            }),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .gap_2()
-                                            .items_center()
-                                            .when(show_search, |row| {
-                                                row.child(
-                                                    div()
-                                                        .w(px(180.))
-                                                        .child(Input::new(&self.recent_search_input)),
-                                                )
-                                            })
                                             .when(!self.store.recent().is_empty(), |row| {
                                                 row.child(
                                                     div()
@@ -2706,303 +3215,610 @@ impl PlayerView {
                                                             this.store.clear_recent();
                                                             cx.notify();
                                                         }))
-                                                        .child("Clear"),
+                                                        .child("Clear unpinned"),
                                                 )
                                             }),
-                                    ),
-                            )
-                            .when(filtered_recent.is_empty(), |col| {
-                                col.child(
-                                    v_flex()
-                                        .w_full()
-                                        .px_6()
-                                        .py_8()
-                                        .gap_2()
-                                        .items_center()
-                                        .rounded(px(10.))
-                                        .bg(palette.panel.opacity(0.6))
-                                        .border_1()
-                                        .border_color(palette.panel_border)
-                                        .child(
-                                            Icon::new(LucideIcon::FolderOpen)
-                                                .size(px(22.))
-                                                .text_color(palette.secondary_text),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(13.))
-                                                .text_color(palette.secondary_text)
-                                                .child(if query.is_empty() {
-                                                    "Drop a video file here, or play a stream URL to build your recent list."
-                                                } else {
-                                                    "No recent items match your search."
-                                                }),
-                                        ),
-                                )
-                            })
-                            .children(filtered_recent.into_iter().map(|item| {
-                                let id = ElementId::Name(SharedString::from(format!(
-                                    "recent-{}",
-                                    item.source
-                                )));
-                                let pin_id = ElementId::Name(SharedString::from(format!(
-                                    "recent-pin-{}",
-                                    item.source
-                                )));
-                                let rm_id = ElementId::Name(SharedString::from(format!(
-                                    "recent-rm-{}",
-                                    item.source
-                                )));
-                                let source_open = item.source.clone();
-                                let source_pin = item.source.clone();
-                                let source_remove = item.source.clone();
-                                let missing_local = !item.is_stream
-                                    && !std::path::Path::new(&item.source).exists();
-                                let subtitle = recent_subtitle(&item.source, item.is_stream);
-                                let progress_ratio = if item.duration_secs > 0.0 {
-                                    (item.position_secs / item.duration_secs).clamp(0.0, 1.0) as f32
-                                } else {
-                                    0.0
-                                };
-                                let time_label = if missing_local {
-                                    "Missing".to_string()
-                                } else if item.duration_secs > 0.0 {
-                                    format!(
-                                        "{} / {}",
-                                        format_time(item.position_secs),
-                                        format_time(item.duration_secs)
                                     )
-                                } else if item.position_secs > 1.0 {
-                                    format_time(item.position_secs)
-                                } else if item.is_stream {
-                                    "Stream".to_string()
-                                } else {
-                                    "Ready".to_string()
-                                };
-                                let age_label = format_relative_time(now, item.last_played_unix);
-                                let icon = if item.is_stream {
-                                    LucideIcon::Globe
-                                } else {
-                                    LucideIcon::Film
-                                };
-
-                                h_flex()
-                                    .id(id)
-                                    .w_full()
-                                    .px_3()
-                                    .py_2p5()
-                                    .gap_3()
-                                    .rounded(px(8.))
-                                    .items_center()
-                                    .justify_between()
-                                    .bg(palette.panel)
-                                    .border_1()
-                                    .border_color(palette.panel_border)
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(palette.raised))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.open_source(source_open.clone(), cx);
-                                    }))
-                                    .child(
-                                        div()
-                                            .size(px(32.))
-                                            .flex_shrink_0()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .rounded(px(6.))
-                                            .bg(palette.window_bg)
-                                            .child(Icon::new(icon).size(px(15.)).text_color(
-                                                if missing_local {
-                                                    palette.warning
-                                                } else if item.is_stream {
-                                                    palette.downloaded
-                                                } else {
-                                                    palette.secondary_text
-                                                },
-                                            )),
-                                    )
-                                    .child(
-                                        v_flex()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .gap_1()
-                                            .child(
-                                                h_flex()
-                                                    .gap_1p5()
-                                                    .items_center()
-                                                    .min_w_0()
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(14.))
-                                                            .text_color(if missing_local {
-                                                                palette.secondary_text
-                                                            } else {
-                                                                palette.text
-                                                            })
-                                                            .truncate()
-                                                            .child(item.title),
-                                                    ),
-                                            )
-                                            .child(
-                                                h_flex()
-                                                    .gap_2()
-                                                    .items_center()
-                                                    .min_w_0()
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(11.))
-                                                            .text_color(palette.secondary_text)
-                                                            .truncate()
-                                                            .child(subtitle),
-                                                    )
-                                                    .when(!age_label.is_empty(), |r| {
-                                                        r.child(
-                                                            div()
-                                                                .text_size(px(11.))
-                                                                .text_color(palette.secondary_text)
-                                                                .flex_shrink_0()
-                                                                .child(format!("· {age_label}")),
-                                                        )
-                                                    }),
-                                            )
-                                            .when(progress_ratio > 0.01, |col| {
-                                                col.child(
+                                    .when(filtered_recent.is_empty(), |col| {
+                                        col.child(
+                                            v_flex()
+                                                .w_full()
+                                                .px_6()
+                                                .py_10()
+                                                .gap_3()
+                                                .items_center()
+                                                .rounded(px(10.))
+                                                .bg(palette.panel.opacity(0.6))
+                                                .border_1()
+                                                .border_color(palette.panel_border)
+                                                .child(
+                                                    Icon::new(LucideIcon::Film)
+                                                        .size(px(26.))
+                                                        .text_color(palette.tertiary_text),
+                                                )
+                                                .child(
                                                     div()
-                                                        .w_full()
-                                                        .h(px(3.))
-                                                        .rounded_full()
-                                                        .bg(palette.track)
+                                                        .text_size(px(13.))
+                                                        .text_color(palette.secondary_text)
+                                                        .child(if query.is_empty() {
+                                                            "Drop a video file anywhere, or open a file or stream URL to begin."
+                                                        } else {
+                                                            "No items match your search."
+                                                        }),
+                                                )
+                                                .when(query.is_empty(), |empty| {
+                                                    empty.child(
+                                                        h_flex()
+                                                            .gap_2()
+                                                            .child(
+                                                                Button::new("empty-open-stream")
+                                                                    .small()
+                                                                    .label("Open stream…")
+                                                                    .on_click(cx.listener(
+                                                                        |this, _, window, cx| {
+                                                                            this.open_stream_modal(
+                                                                                window, cx,
+                                                                            );
+                                                                        },
+                                                                    )),
+                                                            )
+                                                            .child(
+                                                                Button::new("empty-open-file")
+                                                                    .small()
+                                                                    .primary()
+                                                                    .label("Open file…")
+                                                                    .on_click(cx.listener(
+                                                                        |this, _, _, cx| {
+                                                                            this.prompt_open_file(
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    )),
+                                                            ),
+                                                    )
+                                                }),
+                                        )
+                                    })
+                                    .when(
+                                        !filtered_recent.is_empty()
+                                            && view_mode == RecentViewMode::Grid,
+                                        |col| {
+                                            col.child(h_flex().w_full().gap_3().flex_wrap().children(
+                                                filtered_recent.iter().cloned().map(|item| {
+                                                    let id = ElementId::Name(SharedString::from(
+                                                        format!("grid-{}", item.source),
+                                                    ));
+                                                    let pin_id = ElementId::Name(SharedString::from(
+                                                        format!("grid-pin-{}", item.source),
+                                                    ));
+                                                    let rm_id = ElementId::Name(SharedString::from(
+                                                        format!("grid-rm-{}", item.source),
+                                                    ));
+                                                    let source_open = item.source.clone();
+                                                    let source_pin = item.source.clone();
+                                                    let source_rm = item.source.clone();
+                                                    let missing_local = !item.is_stream
+                                                        && !std::path::Path::new(&item.source)
+                                                            .exists();
+                                                    let ratio = if item.duration_secs > 0.0 {
+                                                        (item.position_secs / item.duration_secs)
+                                                            .clamp(0.0, 1.0)
+                                                            as f32
+                                                    } else {
+                                                        0.0
+                                                    };
+                                                    let age = format_relative_time(
+                                                        now,
+                                                        item.last_played_unix,
+                                                    );
+                                                    let badge = if missing_local {
+                                                        Some(("Missing", palette.warning))
+                                                    } else if item.is_stream {
+                                                        Some(("Stream", palette.downloaded))
+                                                    } else {
+                                                        None
+                                                    };
+
+                                                    v_flex()
+                                                        .id(id)
+                                                        .w(px(212.))
+                                                        .gap_1p5()
+                                                        .cursor_pointer()
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.open_source(
+                                                                    source_open.clone(),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
                                                         .child(
                                                             div()
-                                                                .h_full()
-                                                                .w(relative(progress_ratio))
-                                                                .rounded_full()
-                                                                .bg(palette.played),
-                                                        ),
-                                                )
-                                            }),
+                                                                .w_full()
+                                                                .h(px(116.))
+                                                                .rounded(px(9.))
+                                                                .overflow_hidden()
+                                                                .relative()
+                                                                .bg(palette.window_deep)
+                                                                .border_1()
+                                                                .border_color(palette.panel_border)
+                                                                .hover(|s| {
+                                                                    s.border_color(
+                                                                        palette.border_bright,
+                                                                    )
+                                                                })
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .child(
+                                                                    Icon::new(if item.is_stream {
+                                                                        LucideIcon::Globe
+                                                                    } else {
+                                                                        LucideIcon::Film
+                                                                    })
+                                                                    .size(px(22.))
+                                                                    .text_color(if missing_local {
+                                                                        palette.warning
+                                                                    } else if item.is_stream {
+                                                                        palette
+                                                                            .downloaded
+                                                                            .opacity(0.8)
+                                                                    } else {
+                                                                        palette.tertiary_text
+                                                                    }),
+                                                                )
+                                                                .when_some(badge, |tile, (b, c)| {
+                                                                    tile.child(
+                                                                        div()
+                                                                            .absolute()
+                                                                            .top_2()
+                                                                            .left_2()
+                                                                            .px_1p5()
+                                                                            .py_0p5()
+                                                                            .rounded(px(4.))
+                                                                            .bg(palette
+                                                                                .video_surround
+                                                                                .opacity(0.8))
+                                                                            .text_size(px(10.))
+                                                                            .text_color(c)
+                                                                            .child(b),
+                                                                    )
+                                                                })
+                                                                .child(
+                                                                    h_flex()
+                                                                        .absolute()
+                                                                        .top_1p5()
+                                                                        .right_1p5()
+                                                                        .gap_1()
+                                                                        .child(
+                                                                            div()
+                                                                                .id(pin_id)
+                                                                                .size(px(22.))
+                                                                                .rounded(px(4.))
+                                                                                .bg(palette
+                                                                                    .video_surround
+                                                                                    .opacity(0.72))
+                                                                                .flex()
+                                                                                .items_center()
+                                                                                .justify_center()
+                                                                                .hover(|s| {
+                                                                                    s.bg(palette
+                                                                                        .raised)
+                                                                                })
+                                                                                .on_click(
+                                                                                    cx.listener(
+                                                                                        move |this,
+                                                                                              _,
+                                                                                              _,
+                                                                                              cx| {
+                                                                                            cx.stop_propagation();
+                                                                                            this.store.toggle_pin_recent(&source_pin);
+                                                                                            cx.notify();
+                                                                                        },
+                                                                                    ),
+                                                                                )
+                                                                                .child(
+                                                                                    Icon::new(
+                                                                                        LucideIcon::Pin,
+                                                                                    )
+                                                                                    .size(px(11.))
+                                                                                    .text_color(
+                                                                                        if item
+                                                                                            .pinned
+                                                                                        {
+                                                                                            palette
+                                                                                                .accent
+                                                                                        } else {
+                                                                                            palette
+                                                                                                .tertiary_text
+                                                                                        },
+                                                                                    ),
+                                                                                ),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .id(rm_id)
+                                                                                .size(px(22.))
+                                                                                .rounded(px(4.))
+                                                                                .bg(palette
+                                                                                    .video_surround
+                                                                                    .opacity(0.72))
+                                                                                .flex()
+                                                                                .items_center()
+                                                                                .justify_center()
+                                                                                .hover(|s| {
+                                                                                    s.bg(palette
+                                                                                        .raised)
+                                                                                })
+                                                                                .on_click(
+                                                                                    cx.listener(
+                                                                                        move |this,
+                                                                                              _,
+                                                                                              _,
+                                                                                              cx| {
+                                                                                            cx.stop_propagation();
+                                                                                            this.store.remove_recent(&source_rm);
+                                                                                            cx.notify();
+                                                                                        },
+                                                                                    ),
+                                                                                )
+                                                                                .child(
+                                                                                    Icon::new(
+                                                                                        LucideIcon::X,
+                                                                                    )
+                                                                                    .size(px(11.))
+                                                                                    .text_color(
+                                                                                        palette
+                                                                                            .secondary_text,
+                                                                                    ),
+                                                                                ),
+                                                                        ),
+                                                                )
+                                                                .when(ratio > 0.01, |tile| {
+                                                                    tile.child(
+                                                                        div()
+                                                                            .absolute()
+                                                                            .left_0()
+                                                                            .right_0()
+                                                                            .bottom_0()
+                                                                            .h(px(3.))
+                                                                            .bg(palette.track)
+                                                                            .child(
+                                                                                div()
+                                                                                    .h_full()
+                                                                                    .w(relative(
+                                                                                        ratio,
+                                                                                    ))
+                                                                                    .bg(palette
+                                                                                        .accent),
+                                                                            ),
+                                                                    )
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(13.))
+                                                                .text_color(if missing_local {
+                                                                    palette.secondary_text
+                                                                } else {
+                                                                    palette.body_text
+                                                                })
+                                                                .truncate()
+                                                                .child(item.title),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(11.))
+                                                                .text_color(palette.tertiary_text)
+                                                                .truncate()
+                                                                .child(if item.duration_secs > 0.0 {
+                                                                    format!(
+                                                                        "{} / {}",
+                                                                        format_time(
+                                                                            item.position_secs
+                                                                        ),
+                                                                        format_time(
+                                                                            item.duration_secs
+                                                                        )
+                                                                    )
+                                                                } else {
+                                                                    age
+                                                                }),
+                                                        )
+                                                }),
+                                            ))
+                                        },
                                     )
+                                    .when(
+                                        !filtered_recent.is_empty()
+                                            && view_mode == RecentViewMode::List,
+                                        |col| {
+                                            col.children(filtered_recent.into_iter().map(|item| {
+                                                let id = ElementId::Name(SharedString::from(
+                                                    format!("recent-{}", item.source),
+                                                ));
+                                                let pin_id = ElementId::Name(SharedString::from(
+                                                    format!("recent-pin-{}", item.source),
+                                                ));
+                                                let rm_id = ElementId::Name(SharedString::from(
+                                                    format!("recent-rm-{}", item.source),
+                                                ));
+                                                let source_open = item.source.clone();
+                                                let source_pin = item.source.clone();
+                                                let source_remove = item.source.clone();
+                                                let missing_local = !item.is_stream
+                                                    && !std::path::Path::new(&item.source).exists();
+                                                let subtitle =
+                                                    recent_subtitle(&item.source, item.is_stream);
+                                                let progress_ratio = if item.duration_secs > 0.0 {
+                                                    (item.position_secs / item.duration_secs)
+                                                        .clamp(0.0, 1.0)
+                                                        as f32
+                                                } else {
+                                                    0.0
+                                                };
+                                                let time_label = if missing_local {
+                                                    "Missing".to_string()
+                                                } else if item.duration_secs > 0.0 {
+                                                    format!(
+                                                        "{} / {}",
+                                                        format_time(item.position_secs),
+                                                        format_time(item.duration_secs)
+                                                    )
+                                                } else if item.position_secs > 1.0 {
+                                                    format_time(item.position_secs)
+                                                } else if item.is_stream {
+                                                    "Stream".to_string()
+                                                } else {
+                                                    "Ready".to_string()
+                                                };
+                                                let age_label = format_relative_time(
+                                                    now,
+                                                    item.last_played_unix,
+                                                );
+                                                let icon = if item.is_stream {
+                                                    LucideIcon::Globe
+                                                } else {
+                                                    LucideIcon::Film
+                                                };
+
+                                                h_flex()
+                                                    .id(id)
+                                                    .w_full()
+                                                    .px_3()
+                                                    .py_2()
+                                                    .gap_3()
+                                                    .rounded(px(8.))
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .bg(palette.panel)
+                                                    .border_1()
+                                                    .border_color(palette.panel_border)
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(palette.raised))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.open_source(source_open.clone(), cx);
+                                                    }))
+                                                    .child(
+                                                        div()
+                                                            .size(px(32.))
+                                                            .flex_shrink_0()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .rounded(px(6.))
+                                                            .bg(palette.window_deep)
+                                                            .child(
+                                                                Icon::new(icon)
+                                                                    .size(px(15.))
+                                                                    .text_color(
+                                                                        if missing_local {
+                                                                            palette.warning
+                                                                        } else if item.is_stream {
+                                                                            palette.downloaded
+                                                                        } else {
+                                                                            palette.secondary_text
+                                                                        },
+                                                                    ),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        v_flex()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .gap_1()
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(13.))
+                                                                    .text_color(if missing_local {
+                                                                        palette.secondary_text
+                                                                    } else {
+                                                                        palette.text
+                                                                    })
+                                                                    .truncate()
+                                                                    .child(item.title),
+                                                            )
+                                                            .child(
+                                                                h_flex()
+                                                                    .gap_2()
+                                                                    .items_center()
+                                                                    .min_w_0()
+                                                                    .child(
+                                                                        div()
+                                                                            .text_size(px(11.))
+                                                                            .text_color(
+                                                                                palette
+                                                                                    .tertiary_text,
+                                                                            )
+                                                                            .truncate()
+                                                                            .child(subtitle),
+                                                                    )
+                                                                    .when(
+                                                                        !age_label.is_empty(),
+                                                                        |r| {
+                                                                            r.child(
+                                                                                div()
+                                                                                    .text_size(px(
+                                                                                        11.,
+                                                                                    ))
+                                                                                    .text_color(
+                                                                                        palette
+                                                                                            .tertiary_text,
+                                                                                    )
+                                                                                    .flex_shrink_0()
+                                                                                    .child(format!(
+                                                                                        "· {age_label}"
+                                                                                    )),
+                                                                            )
+                                                                        },
+                                                                    ),
+                                                            )
+                                                            .when(progress_ratio > 0.01, |c| {
+                                                                c.child(
+                                                                    div()
+                                                                        .w_full()
+                                                                        .h(px(3.))
+                                                                        .rounded_full()
+                                                                        .bg(palette.track)
+                                                                        .child(
+                                                                            div()
+                                                                                .h_full()
+                                                                                .w(relative(
+                                                                                    progress_ratio,
+                                                                                ))
+                                                                                .rounded_full()
+                                                                                .bg(palette.accent),
+                                                                        ),
+                                                                )
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        h_flex()
+                                                            .gap_1p5()
+                                                            .items_center()
+                                                            .flex_shrink_0()
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(12.))
+                                                                    .text_color(if missing_local {
+                                                                        palette.warning
+                                                                    } else {
+                                                                        palette.secondary_text
+                                                                    })
+                                                                    .mr_1()
+                                                                    .child(time_label),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .id(pin_id)
+                                                                    .size(px(24.))
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .rounded(px(5.))
+                                                                    .cursor_pointer()
+                                                                    .hover(|s| {
+                                                                        s.bg(palette.track)
+                                                                    })
+                                                                    .tooltip(|window, cx| {
+                                                                        Tooltip::new("Pin / unpin")
+                                                                            .build(window, cx)
+                                                                    })
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            cx.stop_propagation();
+                                                                            this.store
+                                                                                .toggle_pin_recent(
+                                                                                    &source_pin,
+                                                                                );
+                                                                            cx.notify();
+                                                                        },
+                                                                    ))
+                                                                    .child(
+                                                                        Icon::new(LucideIcon::Pin)
+                                                                            .size(px(13.))
+                                                                            .text_color(
+                                                                                if item.pinned {
+                                                                                    palette.accent
+                                                                                } else {
+                                                                                    palette
+                                                                                        .tertiary_text
+                                                                                },
+                                                                            ),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .id(rm_id)
+                                                                    .size(px(24.))
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .rounded(px(5.))
+                                                                    .cursor_pointer()
+                                                                    .hover(|s| {
+                                                                        s.bg(palette.track)
+                                                                    })
+                                                                    .tooltip(|window, cx| {
+                                                                        Tooltip::new(
+                                                                            "Remove from recent",
+                                                                        )
+                                                                        .build(window, cx)
+                                                                    })
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            cx.stop_propagation();
+                                                                            this.store
+                                                                                .remove_recent(
+                                                                                    &source_remove,
+                                                                                );
+                                                                            cx.notify();
+                                                                        },
+                                                                    ))
+                                                                    .child(
+                                                                        Icon::new(LucideIcon::X)
+                                                                            .size(px(13.))
+                                                                            .text_color(
+                                                                                palette
+                                                                                    .secondary_text,
+                                                                            ),
+                                                                    ),
+                                                            ),
+                                                    )
+                                            }))
+                                        },
+                                    ),
+                            )
+                            // Quiet shortcut footer
+                            .child(
+                                h_flex()
+                                    .pt_3()
+                                    .border_t_1()
+                                    .border_color(palette.panel_border)
+                                    .gap_4()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_between()
                                     .child(
                                         h_flex()
-                                            .gap_1p5()
-                                            .items_center()
-                                            .flex_shrink_0()
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.))
-                                                    .text_color(if missing_local {
-                                                        palette.warning
-                                                    } else {
-                                                        palette.secondary_text
-                                                    })
-                                                    .mr_1()
-                                                    .child(time_label),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id(pin_id)
-                                                    .size(px(24.))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .rounded(px(5.))
-                                                    .cursor_pointer()
-                                                    .hover(|s| s.bg(palette.track))
-                                                    .tooltip(|window, cx| {
-                                                        Tooltip::new("Pin / unpin")
-                                                            .build(window, cx)
-                                                    })
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            cx.stop_propagation();
-                                                            this.store
-                                                                .toggle_pin_recent(&source_pin);
-                                                            cx.notify();
-                                                        },
-                                                    ))
-                                                    .child(
-                                                        Icon::new(LucideIcon::Pin)
-                                                            .size(px(13.))
-                                                            .text_color(if item.pinned {
-                                                                palette.downloaded
-                                                            } else {
-                                                                palette.secondary_text.opacity(0.6)
-                                                            }),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id(rm_id)
-                                                    .size(px(24.))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .rounded(px(5.))
-                                                    .cursor_pointer()
-                                                    .hover(|s| s.bg(palette.track))
-                                                    .tooltip(|window, cx| {
-                                                        Tooltip::new("Remove from recent")
-                                                            .build(window, cx)
-                                                    })
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            cx.stop_propagation();
-                                                            this.store
-                                                                .remove_recent(&source_remove);
-                                                            cx.notify();
-                                                        },
-                                                    ))
-                                                    .child(
-                                                        Icon::new(LucideIcon::X)
-                                                            .size(px(13.))
-                                                            .text_color(palette.secondary_text),
-                                                    ),
-                                            ),
+                                            .gap_4()
+                                            .flex_wrap()
+                                            .child(shortcut_hint("Space", "Play / Pause", palette))
+                                            .child(shortcut_hint("← / →", "Seek", palette))
+                                            .child(shortcut_hint("Ctrl+L", "Open stream", palette))
+                                            .child(shortcut_hint("F", "Fullscreen", palette))
+                                            .child(shortcut_hint("?", "Shortcuts", palette)),
                                     )
-                            })),
-                    )
-                    // Compact shortcut hints
-                    .child(
-                        h_flex()
-                            .gap_4()
-                            .flex_wrap()
-                            .child(shortcut_hint("Space", "Play / Pause", palette))
-                            .child(shortcut_hint("← / →", "Seek", palette))
-                            .child(shortcut_hint("1", "1× speed", palette))
-                            .child(shortcut_hint("L", "A–B loop", palette))
-                            .child(shortcut_hint("F", "Fullscreen", palette))
-                            .child(shortcut_hint("?", "All shortcuts", palette)),
-                    )
-                    // Footer
-                    .child(
-                        h_flex()
-                            .pt_3()
-                            .border_t_1()
-                            .border_color(palette.panel_border)
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .id("footer-version-link")
-                                    .cursor_pointer()
-                                    .text_size(px(12.))
-                                    .text_color(palette.secondary_text)
-                                    .hover(|s| s.text_color(palette.text))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.open_settings(SettingsTab::About, cx);
-                                    }))
-                                    .child(format!("v-player v{version}{update_hint}")),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(palette.secondary_text)
-                                    .child(match self.backend {
-                                        Some(SurfaceBackend::D3d11) => "Engine: libmpv (D3D11)",
-                                        Some(SurfaceBackend::Software) => "Engine: libmpv (SW)",
-                                        None => "Engine: libmpv missing",
-                                    }),
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(palette.tertiary_text)
+                                            .child(match self.backend {
+                                                Some(SurfaceBackend::D3d11) => "libmpv · D3D11",
+                                                Some(SurfaceBackend::Software) => "libmpv · SW",
+                                                None => "libmpv missing",
+                                            }),
+                                    ),
                             ),
                     ),
             )
@@ -3013,14 +3829,48 @@ impl PlayerView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let palette = PlayerPalette::default();
+        let palette = self.palette();
         let settings = self.store.settings().clone();
         let tab = self.settings_tab;
+        let query = self.settings_query.to_ascii_lowercase();
+        let searching = !query.is_empty();
         let recent_count = self.store.recent().len();
         let pinned_count = self.store.recent().iter().filter(|r| r.pinned).count();
         let store_path = self.store.path().display().to_string();
         let version = env!("CARGO_PKG_VERSION");
         let confirm_clear = self.confirm_clear_history;
+        let current_accent_rgb = parse_hex_rgb(&settings.accent_color).unwrap_or(0xD37918);
+        let accent_error = self.accent_hex_error;
+
+        let show_tab = |t: SettingsTab, keywords: &str| -> bool {
+            if searching {
+                keywords.contains(&query)
+            } else {
+                tab == t
+            }
+        };
+
+        let show_general = show_tab(
+            SettingsTab::General,
+            "appearance theme accent color orange custom hex awake sleep screen auto hide controls updates history clear",
+        );
+        let show_playback = show_tab(
+            SettingsTab::Playback,
+            "resume position hardware decoding hwdec speed remember seek step volume boost limit scroll",
+        );
+        let show_subtitles = show_tab(
+            SettingsTab::Subtitles,
+            "subtitles auto load srt ass vtt size scale position",
+        );
+        let show_cache = show_tab(
+            SettingsTab::Cache,
+            "network cache buffer preset low latency balanced aggressive forward backward readahead pause timeout reconnect retry seek precision user agent referrer",
+        );
+        let show_shortcuts = !searching && tab == SettingsTab::Shortcuts;
+        let show_about = show_tab(
+            SettingsTab::About,
+            "updates about version renderer engine libmpv check",
+        );
 
         let update_status = match &self.update_state {
             UpdateState::Idle => "Not checked yet".to_string(),
@@ -3051,168 +3901,409 @@ impl PlayerView {
             Some((maj, min)) => format!("libmpv API {maj}.{min}"),
             None => "libmpv missing".to_string(),
         };
+        let page_title = if searching {
+            format!("Search results for \"{}\"", self.settings_query)
+        } else {
+            match tab {
+                SettingsTab::General => "Global Settings".to_string(),
+                SettingsTab::Playback => "Playback Preferences".to_string(),
+                SettingsTab::Subtitles => "Subtitle Defaults".to_string(),
+                SettingsTab::Cache => "Network & Cache".to_string(),
+                SettingsTab::Shortcuts => "Keyboard Shortcuts".to_string(),
+                SettingsTab::About => "Updates & About".to_string(),
+            }
+        };
         let _ = window;
 
-        v_flex()
-            .id("settings-scroll")
+        h_flex()
             .size_full()
-            .overflow_y_scroll()
             .bg(palette.window_bg)
-            .px_8()
-            .py_6()
-            .items_center()
+            // Figma-style grouped left settings sidebar
             .child(
                 v_flex()
-                    .w_full()
-                    .max_w(px(740.))
-                    .gap_5()
+                    .w(px(226.))
+                    .h_full()
+                    .flex_shrink_0()
+                    .bg(palette.sidebar_bg)
+                    .border_r_1()
+                    .border_color(palette.panel_border)
+                    .p_3()
+                    .gap_3()
+                    .child(
+                        div()
+                            .rounded(px(7.))
+                            .bg(palette.window_deep)
+                            .border_1()
+                            .border_color(palette.panel_border)
+                            .child(Input::new(&self.settings_search_input)),
+                    )
                     .child(
                         v_flex()
-                            .gap_1()
+                            .id("settings-nav-scroll")
+                            .flex_1()
+                            .overflow_y_scroll()
+                            .gap_0p5()
+                            .child(settings_group_label("App", palette))
+                            .child(sidebar_nav_item(
+                                "stab-general",
+                                LucideIcon::SlidersHorizontal,
+                                "General",
+                                !searching && tab == SettingsTab::General,
+                                palette,
+                                cx.listener(|this, _, window, cx| {
+                                    this.settings_tab = SettingsTab::General;
+                                    this.settings_query.clear();
+                                    this.settings_search_input.update(cx, |i, cx| {
+                                        i.set_value("", window, cx);
+                                    });
+                                    this.confirm_clear_history = false;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(sidebar_nav_item(
+                                "stab-shortcuts",
+                                LucideIcon::Keyboard,
+                                "Shortcuts",
+                                !searching && tab == SettingsTab::Shortcuts,
+                                palette,
+                                cx.listener(|this, _, window, cx| {
+                                    this.settings_tab = SettingsTab::Shortcuts;
+                                    this.settings_query.clear();
+                                    this.settings_search_input.update(cx, |i, cx| {
+                                        i.set_value("", window, cx);
+                                    });
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(div().h(px(10.)))
+                            .child(settings_group_label("Media", palette))
+                            .child(sidebar_nav_item(
+                                "stab-playback",
+                                LucideIcon::Play,
+                                "Playback",
+                                !searching && tab == SettingsTab::Playback,
+                                palette,
+                                cx.listener(|this, _, window, cx| {
+                                    this.settings_tab = SettingsTab::Playback;
+                                    this.settings_query.clear();
+                                    this.settings_search_input.update(cx, |i, cx| {
+                                        i.set_value("", window, cx);
+                                    });
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(sidebar_nav_item(
+                                "stab-subtitles",
+                                LucideIcon::Captions,
+                                "Subtitles",
+                                !searching && tab == SettingsTab::Subtitles,
+                                palette,
+                                cx.listener(|this, _, window, cx| {
+                                    this.settings_tab = SettingsTab::Subtitles;
+                                    this.settings_query.clear();
+                                    this.settings_search_input.update(cx, |i, cx| {
+                                        i.set_value("", window, cx);
+                                    });
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(div().h(px(10.)))
+                            .child(settings_group_label("System", palette))
+                            .child(sidebar_nav_item(
+                                "stab-cache",
+                                LucideIcon::Globe,
+                                "Network & Cache",
+                                !searching && tab == SettingsTab::Cache,
+                                palette,
+                                cx.listener(|this, _, window, cx| {
+                                    this.settings_tab = SettingsTab::Cache;
+                                    this.settings_query.clear();
+                                    this.settings_search_input.update(cx, |i, cx| {
+                                        i.set_value("", window, cx);
+                                    });
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(sidebar_nav_item(
+                                "stab-about",
+                                LucideIcon::Info,
+                                "About & Updates",
+                                !searching && tab == SettingsTab::About,
+                                palette,
+                                cx.listener(|this, _, window, cx| {
+                                    this.settings_tab = SettingsTab::About;
+                                    this.settings_query.clear();
+                                    this.settings_search_input.update(cx, |i, cx| {
+                                        i.set_value("", window, cx);
+                                    });
+                                    cx.notify();
+                                }),
+                            )),
+                    ),
+            )
+            // Right pane
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .h(px(52.))
+                            .flex_shrink_0()
+                            .px_7()
+                            .items_center()
+                            .justify_between()
+                            .border_b_1()
+                            .border_color(palette.panel_border)
                             .child(
                                 div()
-                                    .text_size(px(22.))
-                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(px(15.))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(palette.text)
-                                    .child("Settings"),
+                                    .child(page_title),
                             )
                             .child(
                                 div()
-                                    .text_size(px(13.))
-                                    .text_color(palette.secondary_text)
-                                    .child("All changes are saved automatically."),
-                            ),
-                    )
-                    // Tab bar
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .pb_2()
-                            .border_b_1()
-                            .border_color(palette.panel_border)
-                            .flex_wrap()
-                            .children([
-                                (SettingsTab::General, "General"),
-                                (SettingsTab::Playback, "Playback"),
-                                (SettingsTab::Subtitles, "Subtitles"),
-                                (SettingsTab::Cache, "Network & Cache"),
-                                (SettingsTab::About, "Shortcuts & About"),
-                            ]
-                            .into_iter()
-                            .map(|(t, label)| {
-                                let active = tab == t;
-                                div()
-                                    .id(ElementId::Name(SharedString::from(format!(
-                                        "settings-tab-{label}"
-                                    ))))
-                                    .px_3()
-                                    .py_1p5()
+                                    .id("settings-close-btn")
+                                    .size(px(28.))
                                     .rounded(px(6.))
                                     .cursor_pointer()
-                                    .text_size(px(13.))
-                                    .font_weight(if active {
-                                        FontWeight::MEDIUM
-                                    } else {
-                                        FontWeight::NORMAL
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .hover(|s| s.bg(palette.raised))
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("Close settings (Esc)").build(window, cx)
                                     })
-                                    .bg(if active {
-                                        palette.raised
-                                    } else {
-                                        gpui_kit::transparent_black()
-                                    })
-                                    .text_color(if active {
-                                        palette.played
-                                    } else {
-                                        palette.secondary_text
-                                    })
-                                    .hover(|s| s.text_color(palette.text))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.settings_tab = t;
-                                        this.confirm_clear_history = false;
-                                        cx.notify();
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.close_settings(cx);
                                     }))
-                                    .child(label)
-                            })),
+                                    .child(
+                                        Icon::new(LucideIcon::X)
+                                            .size(px(15.))
+                                            .text_color(palette.secondary_text),
+                                    ),
+                            ),
                     )
-                    // General tab
-                    .when(tab == SettingsTab::General, |el| {
-                        el.child(
-                            v_flex()
-                                .gap_2()
-                                .child(settings_row(
-                                    "Keep screen awake",
-                                    "Prevent Windows display and system sleep.",
-                                    palette,
-                                    h_flex().gap_1().children(
-                                        [
-                                            (SleepMode::WhilePlaying, "While playing"),
-                                            (SleepMode::AlwaysOpen, "Always open"),
-                                            (SleepMode::Off, "Off"),
-                                        ]
-                                        .into_iter()
-                                        .map(|(mode, label)| {
-                                            choice_chip(
-                                                ElementId::Name(SharedString::from(format!(
-                                                    "sleep-{label}"
-                                                ))),
-                                                label.to_string(),
-                                                settings.sleep_mode == mode,
+                    .child(
+                        v_flex()
+                            .id("settings-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .px_7()
+                            .py_5()
+                            .gap_6()
+                            // General section
+                            .when(show_general, |el| {
+                                el.child(
+                                    v_flex()
+                                        .w_full()
+                                        .max_w(px(740.))
+                                        .gap_2()
+                                        .child(settings_section_title("Appearance", palette))
+                                        .child(settings_row(
+                                            "Accent color",
+                                            "Choose a preset swatch or enter any custom #RRGGBB hex.",
+                                            palette,
+                                            v_flex()
+                                                .items_end()
+                                                .gap_2()
+                                                .child(
+                                                    h_flex()
+                                                        .gap_1p5()
+                                                        .p_1()
+                                                        .rounded(px(7.))
+                                                        .bg(palette.window_deep)
+                                                        .border_1()
+                                                        .border_color(palette.panel_border)
+                                                        .children(
+                                                            ACCENT_SWATCHES.into_iter().map(
+                                                                |(name, hex)| {
+                                                                    let sw_rgb =
+                                                                        parse_hex_rgb(hex)
+                                                                            .unwrap_or(0xD37918);
+                                                                    let selected =
+                                                                        sw_rgb == current_accent_rgb;
+                                                                    div()
+                                                                        .id(ElementId::Name(
+                                                                            SharedString::from(
+                                                                                format!(
+                                                                                    "swatch-{name}"
+                                                                                ),
+                                                                            ),
+                                                                        ))
+                                                                        .size(px(22.))
+                                                                        .rounded(px(5.))
+                                                                        .cursor_pointer()
+                                                                        .p_0p5()
+                                                                        .border_1()
+                                                                        .border_color(if selected {
+                                                                            palette.text
+                                                                        } else {
+                                                                            gpui_kit::transparent_black()
+                                                                        })
+                                                                        .tooltip(move |window, cx| {
+                                                                            Tooltip::new(name)
+                                                                                .build(window, cx)
+                                                                        })
+                                                                        .on_click(cx.listener(
+                                                                            move |this,
+                                                                                  _,
+                                                                                  window,
+                                                                                  cx| {
+                                                                                this.set_accent_color(
+                                                                                    hex, window, cx,
+                                                                                );
+                                                                            },
+                                                                        ))
+                                                                        .child(
+                                                                            div()
+                                                                                .size_full()
+                                                                                .rounded(px(3.))
+                                                                                .bg(gpui_kit::rgb(
+                                                                                    sw_rgb,
+                                                                                )),
+                                                                        )
+                                                                },
+                                                            ),
+                                                        ),
+                                                )
+                                                .child(
+                                                    h_flex()
+                                                        .gap_1p5()
+                                                        .items_center()
+                                                        .child(
+                                                            div()
+                                                                .size(px(18.))
+                                                                .rounded(px(4.))
+                                                                .border_1()
+                                                                .border_color(palette.border_bright)
+                                                                .bg(palette.accent),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .w(px(108.))
+                                                                .child(Input::new(
+                                                                    &self.accent_hex_input,
+                                                                )),
+                                                        )
+                                                        .when(
+                                                            current_accent_rgb != 0xD37918,
+                                                            |row| {
+                                                                row.child(
+                                                                    Button::new("reset-accent-btn")
+                                                                        .small()
+                                                                        .label("Reset")
+                                                                        .on_click(cx.listener(
+                                                                            |this,
+                                                                             _,
+                                                                             window,
+                                                                             cx| {
+                                                                                this.set_accent_color(
+                                                                                    DEFAULT_ACCENT_COLOR,
+                                                                                    window,
+                                                                                    cx,
+                                                                                );
+                                                                            },
+                                                                        )),
+                                                                )
+                                                            },
+                                                        ),
+                                                )
+                                                .when_some(accent_error, |col, msg| {
+                                                    col.child(
+                                                        div()
+                                                            .text_size(px(11.))
+                                                            .text_color(palette.warning)
+                                                            .child(msg),
+                                                    )
+                                                }),
+                                        ))
+                                        .child(div().my_2().h(px(1.)).bg(palette.panel_border))
+                                        .child(settings_section_title("Behavior & Updates", palette))
+                                        .child(settings_row(
+                                            "Keep screen awake",
+                                            "Prevent Windows display and system sleep.",
+                                            palette,
+                                            h_flex().gap_1().children(
+                                                [
+                                                    (SleepMode::WhilePlaying, "While playing"),
+                                                    (SleepMode::AlwaysOpen, "Always open"),
+                                                    (SleepMode::Off, "Off"),
+                                                ]
+                                                .into_iter()
+                                                .map(|(mode, label)| {
+                                                    choice_chip(
+                                                        ElementId::Name(SharedString::from(
+                                                            format!("sleep-{label}"),
+                                                        )),
+                                                        label.to_string(),
+                                                        settings.sleep_mode == mode,
+                                                        palette,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            this.update_settings(
+                                                                |s| s.sleep_mode = mode,
+                                                                cx,
+                                                            );
+                                                        }),
+                                                    )
+                                                }),
+                                            ),
+                                        ))
+                                        .child(settings_row(
+                                            "Controls auto-hide",
+                                            "Delay before hiding the playback bar when the pointer stops.",
+                                            palette,
+                                            h_flex().gap_1().children(
+                                                AUTO_HIDE_PRESETS.into_iter().map(|secs| {
+                                                    let label = if secs == 0 {
+                                                        "Never".to_string()
+                                                    } else {
+                                                        format!("{secs}s")
+                                                    };
+                                                    choice_chip(
+                                                        ElementId::Name(SharedString::from(
+                                                            format!("autohide-{secs}"),
+                                                        )),
+                                                        label,
+                                                        settings.controls_auto_hide_secs == secs,
+                                                        palette,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            this.update_settings(
+                                                                |s| {
+                                                                    s.controls_auto_hide_secs = secs
+                                                                },
+                                                                cx,
+                                                            );
+                                                        }),
+                                                    )
+                                                }),
+                                            ),
+                                        ))
+                                        .child(settings_row(
+                                            "Check for updates automatically",
+                                            "Silently check GitHub Releases 2 seconds after launch.",
+                                            palette,
+                                            on_off_toggle(
+                                                "opt-auto-updates",
+                                                settings.auto_check_updates,
                                                 palette,
-                                                cx.listener(move |this, _, _, cx| {
+                                                cx.listener(|this, _, _, cx| {
+                                                    let next =
+                                                        !this.store.settings().auto_check_updates;
                                                     this.update_settings(
-                                                        |s| s.sleep_mode = mode,
+                                                        |s| s.auto_check_updates = next,
                                                         cx,
                                                     );
                                                 }),
-                                            )
-                                        }),
-                                    ),
-                                ))
-                                .child(settings_row(
-                                    "Controls auto-hide",
-                                    "Delay before hiding the playback bar when the pointer stops.",
-                                    palette,
-                                    h_flex().gap_1().children(
-                                        AUTO_HIDE_PRESETS.into_iter().map(|secs| {
-                                            let label = if secs == 0 {
-                                                "Never".to_string()
-                                            } else {
-                                                format!("{secs}s")
-                                            };
-                                            choice_chip(
-                                                ElementId::Name(SharedString::from(format!(
-                                                    "autohide-{secs}"
-                                                ))),
-                                                label,
-                                                settings.controls_auto_hide_secs == secs,
-                                                palette,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.update_settings(
-                                                        |s| s.controls_auto_hide_secs = secs,
-                                                        cx,
-                                                    );
-                                                }),
-                                            )
-                                        }),
-                                    ),
-                                ))
-                                .child(settings_row(
-                                    "Check for updates automatically",
-                                    "Silently check GitHub Releases 2 seconds after launch.",
-                                    palette,
-                                    Switch::new("opt-auto-updates")
-                                        .checked(settings.auto_check_updates)
-                                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                                            let next = *checked;
-                                            this.update_settings(
-                                                |s| s.auto_check_updates = next,
-                                                cx,
-                                            );
-                                        })),
-                                ))
-                                .child(
-                                    div().pt_3().border_t_1().border_color(palette.panel_border).child(
-                                        settings_row(
+                                            ),
+                                        ))
+                                        .child(div().my_2().h(px(1.)).bg(palette.panel_border))
+                                        .child(settings_section_title("Privacy & History", palette))
+                                        .child(settings_row(
                                             "Recent history",
                                             format!("{recent_count} item(s) ({pinned_count} pinned) · {store_path}"),
                                             palette,
@@ -3257,562 +4348,693 @@ impl PlayerView {
                                                     }))
                                                     .into_any_element()
                                             },
-                                        ),
-                                    ),
-                                ),
-                        )
-                    })
-                    // Playback tab
-                    .when(tab == SettingsTab::Playback, |el| {
-                        el.child(
-                            v_flex()
-                                .gap_2()
-                                .child(settings_row(
-                                    "Resume where you left off",
-                                    "Continue videos and streams from the last saved position.",
-                                    palette,
-                                    Switch::new("opt-remember-pos")
-                                        .checked(settings.remember_position)
-                                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                                            let next = *checked;
-                                            this.update_settings(
-                                                |s| s.remember_position = next,
-                                                cx,
-                                            );
-                                        })),
-                                ))
-                                .child(settings_row(
-                                    "Hardware decoding",
-                                    "Use safe GPU acceleration (auto-safe) with software fallback.",
-                                    palette,
-                                    Switch::new("opt-hwdec")
-                                        .checked(settings.hwdec_enabled)
-                                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                                            let next = *checked;
-                                            if let Some(player) = &this.player {
-                                                let _ = player.set_hwdec(next);
-                                            }
-                                            this.update_settings(|s| s.hwdec_enabled = next, cx);
-                                        })),
-                                ))
-                                .child(settings_row(
-                                    "Default playback speed",
-                                    "Applied when opening a new file or stream.",
-                                    palette,
-                                    h_flex().gap_1().flex_wrap().children(
-                                        DEFAULT_SPEED_PRESETS.into_iter().map(|preset| {
-                                            let active =
-                                                (settings.default_speed - preset).abs() < 0.01;
-                                            choice_chip(
-                                                ElementId::Name(SharedString::from(format!(
-                                                    "def-speed-{preset}"
-                                                ))),
-                                                format_speed(preset),
-                                                active,
-                                                palette,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.update_settings(
-                                                        |s| s.default_speed = preset,
-                                                        cx,
-                                                    );
-                                                }),
-                                            )
-                                        }),
-                                    ),
-                                ))
-                                .child(settings_row(
-                                    "Remember speed across files",
-                                    "Keep your current playback speed when switching videos.",
-                                    palette,
-                                    Switch::new("opt-remember-speed")
-                                        .checked(settings.remember_speed)
-                                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                                            let next = *checked;
-                                            this.update_settings(
-                                                |s| s.remember_speed = next,
-                                                cx,
-                                            );
-                                        })),
-                                ))
-                                .child(settings_row(
-                                    "Keyboard seek step",
-                                    "Seconds jumped when pressing Left or Right arrow.",
-                                    palette,
-                                    h_flex().gap_1().children(
-                                        SEEK_STEP_PRESETS.into_iter().map(|step| {
-                                            let active =
-                                                (settings.seek_step_secs - step).abs() < 0.1;
-                                            choice_chip(
-                                                ElementId::Name(SharedString::from(format!(
-                                                    "seek-step-{step}"
-                                                ))),
-                                                format!("{}s", step.round() as i32),
-                                                active,
-                                                palette,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.update_settings(
-                                                        |s| s.seek_step_secs = step,
-                                                        cx,
-                                                    );
-                                                }),
-                                            )
-                                        }),
-                                    ),
-                                ))
-                                .child(settings_row(
-                                    "Volume boost limit",
-                                    "Maximum volume allowed by the slider and shortcuts.",
-                                    palette,
-                                    h_flex().gap_1().children(
-                                        [100.0_f64, 150.0, 200.0].into_iter().map(|max_v| {
-                                            let active =
-                                                (settings.volume_max - max_v).abs() < 1.0;
-                                            choice_chip(
-                                                ElementId::Name(SharedString::from(format!(
-                                                    "vol-max-{max_v}"
-                                                ))),
-                                                format!("{}%", max_v.round() as i32),
-                                                active,
-                                                palette,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    if let Some(player) = &this.player {
-                                                        let _ = player.set_volume_max(max_v);
-                                                    }
-                                                    this.update_settings(
-                                                        |s| s.volume_max = max_v,
-                                                        cx,
-                                                    );
-                                                }),
-                                            )
-                                        }),
-                                    ),
-                                ))
-                                .child(settings_row(
-                                    "Volume key / scroll step",
-                                    "Amount changed per Up/Down press or scroll tick.",
-                                    palette,
-                                    h_flex().gap_1().children(
-                                        VOLUME_STEP_PRESETS.into_iter().map(|step| {
-                                            let active =
-                                                (settings.volume_step - step).abs() < 0.1;
-                                            choice_chip(
-                                                ElementId::Name(SharedString::from(format!(
-                                                    "vol-step-{step}"
-                                                ))),
-                                                format!("{}%", step.round() as i32),
-                                                active,
-                                                palette,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.update_settings(
-                                                        |s| s.volume_step = step,
-                                                        cx,
-                                                    );
-                                                }),
-                                            )
-                                        }),
-                                    ),
-                                )),
-                        )
-                    })
-                    // Subtitles tab
-                    .when(tab == SettingsTab::Subtitles, |el| {
-                        el.child(
-                            v_flex()
-                                .gap_2()
-                                .child(settings_row(
-                                    "Auto-load matching subtitles",
-                                    "Automatically load .srt, .ass, or .vtt files beside local videos.",
-                                    palette,
-                                    Switch::new("opt-auto-subs")
-                                        .checked(settings.auto_load_subtitles)
-                                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                                            let next = *checked;
-                                            if let Some(player) = &this.player {
-                                                let _ = player.set_auto_load_subtitles(next);
-                                            }
-                                            this.update_settings(
-                                                |s| s.auto_load_subtitles = next,
-                                                cx,
-                                            );
-                                        })),
-                                ))
-                                .child(settings_row(
-                                    "Subtitle size",
-                                    "Scale factor for text subtitles.",
-                                    palette,
-                                    h_flex().gap_1().children(
-                                        SUB_SCALE_PRESETS.into_iter().map(|scale| {
-                                            let active =
-                                                (settings.sub_scale - scale).abs() < 0.05;
-                                            choice_chip(
-                                                ElementId::Name(SharedString::from(format!(
-                                                    "set-sub-scale-{scale}"
-                                                ))),
-                                                format!("{}%", (scale * 100.0).round() as i32),
-                                                active,
-                                                palette,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    if let Some(player) = &this.player {
-                                                        let _ = player.set_sub_scale(scale);
-                                                    }
-                                                    this.update_settings(
-                                                        |s| s.sub_scale = scale,
-                                                        cx,
-                                                    );
-                                                }),
-                                            )
-                                        }),
-                                    ),
-                                ))
-                                .child(settings_row(
-                                    "Subtitle position",
-                                    "Vertical placement near the bottom edge.",
-                                    palette,
-                                    h_flex().gap_1().children(
-                                        SUB_POS_PRESETS.into_iter().map(|(pos, label)| {
-                                            choice_chip(
-                                                ElementId::Name(SharedString::from(format!(
-                                                    "set-sub-pos-{pos}"
-                                                ))),
-                                                label.to_string(),
-                                                settings.sub_pos == pos,
-                                                palette,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    if let Some(player) = &this.player {
-                                                        let _ = player.set_sub_pos(pos);
-                                                    }
-                                                    this.update_settings(
-                                                        |s| s.sub_pos = pos,
-                                                        cx,
-                                                    );
-                                                }),
-                                            )
-                                        }),
-                                    ),
-                                )),
-                        )
-                    })
-                    // Network & Cache tab
-                    .when(tab == SettingsTab::Cache, |el| {
-                        el.child(
-                            v_flex()
-                                .gap_2()
-                                .child(settings_row(
-                                    "Cache profile",
-                                    "Choose a tuned preset or customize individual buffer options.",
-                                    palette,
-                                    h_flex().gap_1().flex_wrap().children(
-                                        [
-                                            (CachePreset::LowLatency, "Low latency"),
-                                            (CachePreset::Balanced, "Balanced"),
-                                            (CachePreset::Aggressive, "Aggressive"),
-                                        ]
-                                        .into_iter()
-                                        .map(|(preset, label)| {
-                                            choice_chip(
-                                                ElementId::Name(SharedString::from(format!(
-                                                    "cache-preset-{label}"
-                                                ))),
-                                                label.to_string(),
-                                                settings.cache_preset == preset,
-                                                palette,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.store
-                                                        .settings_mut()
-                                                        .apply_cache_preset(preset);
-                                                    this.apply_and_save_cache(cx);
-                                                }),
-                                            )
-                                        }),
-                                    ),
-                                ))
-                                .child(settings_row(
-                                    "Enable demuxer cache",
-                                    "Buffer network streams in memory for smoother seeking.",
-                                    palette,
-                                    Switch::new("opt-cache-enabled")
-                                        .checked(settings.cache_enabled)
-                                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                                            this.store.settings_mut().cache_enabled = *checked;
-                                            this.store.settings_mut().cache_preset =
-                                                CachePreset::Custom;
-                                            this.apply_and_save_cache(cx);
-                                        })),
-                                ))
-                                .child(settings_row(
-                                    "Max forward cache",
-                                    "Memory reserved for buffering ahead of playback.",
-                                    palette,
-                                    h_flex().gap_1().flex_wrap().children(
-                                        CACHE_MB_PRESETS.into_iter().map(|mb| {
-                                            let label = if mb >= 1024 {
-                                                format!("{} GB", mb / 1024)
-                                            } else {
-                                                format!("{mb} MB")
-                                            };
-                                            choice_chip(
-                                                ElementId::Name(SharedString::from(format!(
-                                                    "cache-fwd-{mb}"
-                                                ))),
-                                                label,
-                                                settings.cache_max_mb == mb,
-                                                palette,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.store.settings_mut().cache_max_mb = mb;
-                                                    this.store.settings_mut().cache_preset =
-                                                        CachePreset::Custom;
-                                                    this.apply_and_save_cache(cx);
-                                                }),
-                                            )
-                                        }),
-                                    ),
-                                ))
-                                .child(settings_row(
-                                    "Max backward cache",
-                                    "Memory reserved for instant backward scrubbing.",
-                                    palette,
-                                    h_flex().gap_1().children(
-                                        CACHE_BACK_MB_PRESETS.into_iter().map(|mb| {
-                                            choice_chip(
-                                                ElementId::Name(SharedString::from(format!(
-                                                    "cache-back-{mb}"
-                                                ))),
-                                                format!("{mb} MB"),
-                                                settings.cache_back_mb == mb,
-                                                palette,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.store.settings_mut().cache_back_mb = mb;
-                                                    this.store.settings_mut().cache_preset =
-                                                        CachePreset::Custom;
-                                                    this.apply_and_save_cache(cx);
-                                                }),
-                                            )
-                                        }),
-                                    ),
-                                ))
-                                .child(settings_row(
-                                    "Readahead duration",
-                                    "Target seconds to buffer ahead of playhead.",
-                                    palette,
-                                    h_flex().gap_1().flex_wrap().children(
-                                        READAHEAD_PRESETS.into_iter().map(|secs| {
-                                            choice_chip(
-                                                ElementId::Name(SharedString::from(format!(
-                                                    "readahead-{secs}"
-                                                ))),
-                                                format!("{secs}s"),
-                                                settings.readahead_secs == secs,
-                                                palette,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.store.settings_mut().readahead_secs =
-                                                        secs;
-                                                    this.store.settings_mut().cache_preset =
-                                                        CachePreset::Custom;
-                                                    this.apply_and_save_cache(cx);
-                                                }),
-                                            )
-                                        }),
-                                    ),
-                                ))
-                                .child(settings_row(
-                                    "Pause when buffer empties",
-                                    "Turn off for ultra-low-latency live streams.",
-                                    palette,
-                                    Switch::new("opt-cache-pause")
-                                        .checked(settings.cache_pause)
-                                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                                            this.store.settings_mut().cache_pause = *checked;
-                                            this.store.settings_mut().cache_preset =
-                                                CachePreset::Custom;
-                                            this.apply_and_save_cache(cx);
-                                        })),
-                                ))
-                                .child(settings_row(
-                                    "Initial prebuffer before start",
-                                    "Wait for buffer fill before showing the first frame.",
-                                    palette,
-                                    Switch::new("opt-cache-init")
-                                        .checked(settings.cache_pause_initial)
-                                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                                            this.store.settings_mut().cache_pause_initial =
-                                                *checked;
-                                            this.store.settings_mut().cache_preset =
-                                                CachePreset::Custom;
-                                            this.apply_and_save_cache(cx);
-                                        })),
-                                ))
-                                .child(settings_row(
-                                    "Resume wait after stall",
-                                    "Seconds of data buffered before resuming after underrun.",
-                                    palette,
-                                    h_flex().gap_1().children(
-                                        PAUSE_WAIT_PRESETS.into_iter().map(|secs| {
-                                            choice_chip(
-                                                ElementId::Name(SharedString::from(format!(
-                                                    "pause-wait-{secs}"
-                                                ))),
-                                                format!("{secs}s"),
-                                                (settings.cache_pause_wait_secs - secs).abs()
-                                                    < 0.05,
-                                                palette,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.store
-                                                        .settings_mut()
-                                                        .cache_pause_wait_secs = secs;
-                                                    this.store.settings_mut().cache_preset =
-                                                        CachePreset::Custom;
-                                                    this.apply_and_save_cache(cx);
-                                                }),
-                                            )
-                                        }),
-                                    ),
-                                ))
-                                .child(settings_row(
-                                    "Network timeout",
-                                    "Abort unresponsive connections after this many seconds.",
-                                    palette,
-                                    h_flex().gap_1().children(
-                                        TIMEOUT_PRESETS.into_iter().map(|secs| {
-                                            choice_chip(
-                                                ElementId::Name(SharedString::from(format!(
-                                                    "timeout-{secs}"
-                                                ))),
-                                                format!("{secs}s"),
-                                                settings.network_timeout_secs == secs,
-                                                palette,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.store
-                                                        .settings_mut()
-                                                        .network_timeout_secs = secs;
-                                                    this.store.settings_mut().cache_preset =
-                                                        CachePreset::Custom;
-                                                    this.apply_and_save_cache(cx);
-                                                }),
-                                            )
-                                        }),
-                                    ),
-                                ))
-                                .child(settings_row(
-                                    "Auto-reconnect dropped streams",
-                                    "Reconnect automatically on network drops or 5xx errors.",
-                                    palette,
-                                    Switch::new("opt-auto-reconnect")
-                                        .checked(settings.auto_reconnect)
-                                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                                            this.store.settings_mut().auto_reconnect = *checked;
-                                            this.apply_and_save_cache(cx);
-                                        })),
-                                ))
-                                .child(settings_row(
-                                    "Max retry attempts",
-                                    "Automatic retries with backoff before showing an error.",
-                                    palette,
-                                    h_flex().gap_1().children(
-                                        RETRY_PRESETS.into_iter().map(|n| {
-                                            choice_chip(
-                                                ElementId::Name(SharedString::from(format!(
-                                                    "retries-{n}"
-                                                ))),
-                                                n.to_string(),
-                                                settings.max_stream_retries == n,
-                                                palette,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.update_settings(
-                                                        |s| s.max_stream_retries = n,
-                                                        cx,
-                                                    );
-                                                }),
-                                            )
-                                        }),
-                                    ),
-                                ))
-                                .child(settings_row(
-                                    "Seek precision",
-                                    "Fast seeks to keyframes; Exact decodes to the exact frame.",
-                                    palette,
-                                    h_flex().gap_1().children(
-                                        [
-                                            (SeekPrecision::Fast, "Fast"),
-                                            (SeekPrecision::Balanced, "Balanced"),
-                                            (SeekPrecision::Exact, "Exact"),
-                                        ]
-                                        .into_iter()
-                                        .map(|(mode, label)| {
-                                            choice_chip(
-                                                ElementId::Name(SharedString::from(format!(
-                                                    "seek-prec-{label}"
-                                                ))),
-                                                label.to_string(),
-                                                settings.seek_precision == mode,
-                                                palette,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.store.settings_mut().seek_precision =
-                                                        mode;
-                                                    this.apply_and_save_cache(cx);
-                                                }),
-                                            )
-                                        }),
-                                    ),
-                                ))
-                                .child(
+                                        )),
+                                )
+                            })
+                            // Playback section
+                            .when(show_playback, |el| {
+                                el.child(
                                     v_flex()
-                                        .pt_2()
+                                        .w_full()
+                                        .max_w(px(740.))
                                         .gap_2()
-                                        .border_t_1()
-                                        .border_color(palette.panel_border)
+                                        .child(settings_section_title("Startup & Decoding", palette))
+                                        .child(settings_row(
+                                            "Resume where you left off",
+                                            "Continue videos and streams from the last saved position.",
+                                            palette,
+                                            on_off_toggle(
+                                                "opt-remember-pos",
+                                                settings.remember_position,
+                                                palette,
+                                                cx.listener(|this, _, _, cx| {
+                                                    let next =
+                                                        !this.store.settings().remember_position;
+                                                    this.update_settings(
+                                                        |s| s.remember_position = next,
+                                                        cx,
+                                                    );
+                                                }),
+                                            ),
+                                        ))
+                                        .child(settings_row(
+                                            "Hardware decoding",
+                                            "Use safe GPU acceleration (auto-safe) with software fallback.",
+                                            palette,
+                                            on_off_toggle(
+                                                "opt-hwdec",
+                                                settings.hwdec_enabled,
+                                                palette,
+                                                cx.listener(|this, _, _, cx| {
+                                                    let next = !this.store.settings().hwdec_enabled;
+                                                    if let Some(player) = &this.player {
+                                                        let _ = player.set_hwdec(next);
+                                                    }
+                                                    this.update_settings(
+                                                        |s| s.hwdec_enabled = next,
+                                                        cx,
+                                                    );
+                                                }),
+                                            ),
+                                        ))
+                                        .child(div().my_2().h(px(1.)).bg(palette.panel_border))
+                                        .child(settings_section_title("Speed & Seeking", palette))
+                                        .child(settings_row(
+                                            "Default playback speed",
+                                            "Applied when opening a new file or stream.",
+                                            palette,
+                                            h_flex().gap_1().flex_wrap().children(
+                                                DEFAULT_SPEED_PRESETS.into_iter().map(|preset| {
+                                                    let active = (settings.default_speed - preset)
+                                                        .abs()
+                                                        < 0.01;
+                                                    choice_chip(
+                                                        ElementId::Name(SharedString::from(
+                                                            format!("def-speed-{preset}"),
+                                                        )),
+                                                        format_speed(preset),
+                                                        active,
+                                                        palette,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            this.update_settings(
+                                                                |s| s.default_speed = preset,
+                                                                cx,
+                                                            );
+                                                        }),
+                                                    )
+                                                }),
+                                            ),
+                                        ))
+                                        .child(settings_row(
+                                            "Remember speed across files",
+                                            "Keep your current playback speed when switching videos.",
+                                            palette,
+                                            on_off_toggle(
+                                                "opt-remember-speed",
+                                                settings.remember_speed,
+                                                palette,
+                                                cx.listener(|this, _, _, cx| {
+                                                    let next =
+                                                        !this.store.settings().remember_speed;
+                                                    this.update_settings(
+                                                        |s| s.remember_speed = next,
+                                                        cx,
+                                                    );
+                                                }),
+                                            ),
+                                        ))
+                                        .child(settings_row(
+                                            "Keyboard seek step",
+                                            "Seconds jumped when pressing Left or Right arrow.",
+                                            palette,
+                                            h_flex().gap_1().children(
+                                                SEEK_STEP_PRESETS.into_iter().map(|step| {
+                                                    let active =
+                                                        (settings.seek_step_secs - step).abs()
+                                                            < 0.1;
+                                                    choice_chip(
+                                                        ElementId::Name(SharedString::from(
+                                                            format!("seek-step-{step}"),
+                                                        )),
+                                                        format!("{}s", step.round() as i32),
+                                                        active,
+                                                        palette,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            this.update_settings(
+                                                                |s| s.seek_step_secs = step,
+                                                                cx,
+                                                            );
+                                                        }),
+                                                    )
+                                                }),
+                                            ),
+                                        ))
+                                        .child(div().my_2().h(px(1.)).bg(palette.panel_border))
+                                        .child(settings_section_title("Audio", palette))
+                                        .child(settings_row(
+                                            "Volume boost limit",
+                                            "Maximum volume allowed by the slider and shortcuts.",
+                                            palette,
+                                            h_flex().gap_1().children(
+                                                [100.0_f64, 150.0, 200.0].into_iter().map(
+                                                    |max_v| {
+                                                        let active =
+                                                            (settings.volume_max - max_v).abs()
+                                                                < 1.0;
+                                                        choice_chip(
+                                                            ElementId::Name(SharedString::from(
+                                                                format!("vol-max-{max_v}"),
+                                                            )),
+                                                            format!("{}%", max_v.round() as i32),
+                                                            active,
+                                                            palette,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                if let Some(player) = &this.player {
+                                                                    let _ =
+                                                                        player.set_volume_max(max_v);
+                                                                }
+                                                                this.rebuild_volume_slider(
+                                                                    max_v, cx,
+                                                                );
+                                                                this.update_settings(
+                                                                    |s| s.volume_max = max_v,
+                                                                    cx,
+                                                                );
+                                                            }),
+                                                        )
+                                                    },
+                                                ),
+                                            ),
+                                        ))
+                                        .child(settings_row(
+                                            "Volume key / scroll step",
+                                            "Amount changed per Up/Down press or scroll tick.",
+                                            palette,
+                                            h_flex().gap_1().children(
+                                                VOLUME_STEP_PRESETS.into_iter().map(|step| {
+                                                    let active =
+                                                        (settings.volume_step - step).abs() < 0.1;
+                                                    choice_chip(
+                                                        ElementId::Name(SharedString::from(
+                                                            format!("vol-step-{step}"),
+                                                        )),
+                                                        format!("{}%", step.round() as i32),
+                                                        active,
+                                                        palette,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            this.update_settings(
+                                                                |s| s.volume_step = step,
+                                                                cx,
+                                                            );
+                                                        }),
+                                                    )
+                                                }),
+                                            ),
+                                        )),
+                                )
+                            })
+                            // Subtitles section
+                            .when(show_subtitles, |el| {
+                                el.child(
+                                    v_flex()
+                                        .w_full()
+                                        .max_w(px(740.))
+                                        .gap_2()
+                                        .child(settings_section_title("Loading", palette))
+                                        .child(settings_row(
+                                            "Auto-load matching subtitles",
+                                            "Automatically load .srt, .ass, or .vtt files beside local videos.",
+                                            palette,
+                                            on_off_toggle(
+                                                "opt-auto-subs",
+                                                settings.auto_load_subtitles,
+                                                palette,
+                                                cx.listener(|this, _, _, cx| {
+                                                    let next =
+                                                        !this.store.settings().auto_load_subtitles;
+                                                    if let Some(player) = &this.player {
+                                                        let _ =
+                                                            player.set_auto_load_subtitles(next);
+                                                    }
+                                                    this.update_settings(
+                                                        |s| s.auto_load_subtitles = next,
+                                                        cx,
+                                                    );
+                                                }),
+                                            ),
+                                        ))
+                                        .child(div().my_2().h(px(1.)).bg(palette.panel_border))
+                                        .child(settings_section_title("Appearance", palette))
+                                        .child(settings_row(
+                                            "Subtitle size",
+                                            "Scale factor for text subtitles.",
+                                            palette,
+                                            h_flex().gap_1().children(
+                                                SUB_SCALE_PRESETS.into_iter().map(|scale| {
+                                                    let active =
+                                                        (settings.sub_scale - scale).abs() < 0.05;
+                                                    choice_chip(
+                                                        ElementId::Name(SharedString::from(
+                                                            format!("set-sub-scale-{scale}"),
+                                                        )),
+                                                        format!(
+                                                            "{}%",
+                                                            (scale * 100.0).round() as i32
+                                                        ),
+                                                        active,
+                                                        palette,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            if let Some(player) = &this.player {
+                                                                let _ = player.set_sub_scale(scale);
+                                                            }
+                                                            this.update_settings(
+                                                                |s| s.sub_scale = scale,
+                                                                cx,
+                                                            );
+                                                        }),
+                                                    )
+                                                }),
+                                            ),
+                                        ))
+                                        .child(settings_row(
+                                            "Subtitle position",
+                                            "Vertical placement near the bottom edge.",
+                                            palette,
+                                            h_flex().gap_1().children(
+                                                SUB_POS_PRESETS.into_iter().map(|(pos, label)| {
+                                                    choice_chip(
+                                                        ElementId::Name(SharedString::from(
+                                                            format!("set-sub-pos-{pos}"),
+                                                        )),
+                                                        label.to_string(),
+                                                        settings.sub_pos == pos,
+                                                        palette,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            if let Some(player) = &this.player {
+                                                                let _ = player.set_sub_pos(pos);
+                                                            }
+                                                            this.update_settings(
+                                                                |s| s.sub_pos = pos,
+                                                                cx,
+                                                            );
+                                                        }),
+                                                    )
+                                                }),
+                                            ),
+                                        )),
+                                )
+                            })
+                            // Network & Cache section
+                            .when(show_cache, |el| {
+                                el.child(
+                                    v_flex()
+                                        .w_full()
+                                        .max_w(px(740.))
+                                        .gap_2()
+                                        .child(settings_section_title("Buffering", palette))
+                                        .child(settings_row(
+                                            "Cache profile",
+                                            "Choose a tuned preset or customize individual buffer options.",
+                                            palette,
+                                            h_flex().gap_1().flex_wrap().children(
+                                                [
+                                                    (CachePreset::LowLatency, "Low latency"),
+                                                    (CachePreset::Balanced, "Balanced"),
+                                                    (CachePreset::Aggressive, "Aggressive"),
+                                                ]
+                                                .into_iter()
+                                                .map(|(preset, label)| {
+                                                    choice_chip(
+                                                        ElementId::Name(SharedString::from(
+                                                            format!("cache-preset-{label}"),
+                                                        )),
+                                                        label.to_string(),
+                                                        settings.cache_preset == preset,
+                                                        palette,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            this.store
+                                                                .settings_mut()
+                                                                .apply_cache_preset(preset);
+                                                            this.apply_and_save_cache(cx);
+                                                        }),
+                                                    )
+                                                }),
+                                            ),
+                                        ))
+                                        .child(settings_row(
+                                            "Enable demuxer cache",
+                                            "Buffer network streams in memory for smoother seeking.",
+                                            palette,
+                                            on_off_toggle(
+                                                "opt-cache-enabled",
+                                                settings.cache_enabled,
+                                                palette,
+                                                cx.listener(|this, _, _, cx| {
+                                                    let next = !this.store.settings().cache_enabled;
+                                                    this.store.settings_mut().cache_enabled = next;
+                                                    this.store.settings_mut().cache_preset =
+                                                        CachePreset::Custom;
+                                                    this.apply_and_save_cache(cx);
+                                                }),
+                                            ),
+                                        ))
+                                        .child(settings_row(
+                                            "Max forward cache",
+                                            "Memory reserved for buffering ahead of playback.",
+                                            palette,
+                                            h_flex().gap_1().flex_wrap().children(
+                                                CACHE_MB_PRESETS.into_iter().map(|mb| {
+                                                    let label = if mb >= 1024 {
+                                                        format!("{} GB", mb / 1024)
+                                                    } else {
+                                                        format!("{mb} MB")
+                                                    };
+                                                    choice_chip(
+                                                        ElementId::Name(SharedString::from(
+                                                            format!("cache-fwd-{mb}"),
+                                                        )),
+                                                        label,
+                                                        settings.cache_max_mb == mb,
+                                                        palette,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            this.store.settings_mut().cache_max_mb =
+                                                                mb;
+                                                            this.store.settings_mut().cache_preset =
+                                                                CachePreset::Custom;
+                                                            this.apply_and_save_cache(cx);
+                                                        }),
+                                                    )
+                                                }),
+                                            ),
+                                        ))
+                                        .child(settings_row(
+                                            "Max backward cache",
+                                            "Memory reserved for instant backward scrubbing.",
+                                            palette,
+                                            h_flex().gap_1().children(
+                                                CACHE_BACK_MB_PRESETS.into_iter().map(|mb| {
+                                                    choice_chip(
+                                                        ElementId::Name(SharedString::from(
+                                                            format!("cache-back-{mb}"),
+                                                        )),
+                                                        format!("{mb} MB"),
+                                                        settings.cache_back_mb == mb,
+                                                        palette,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            this.store
+                                                                .settings_mut()
+                                                                .cache_back_mb = mb;
+                                                            this.store.settings_mut().cache_preset =
+                                                                CachePreset::Custom;
+                                                            this.apply_and_save_cache(cx);
+                                                        }),
+                                                    )
+                                                }),
+                                            ),
+                                        ))
+                                        .child(settings_row(
+                                            "Readahead duration",
+                                            "Target seconds to buffer ahead of playhead.",
+                                            palette,
+                                            h_flex().gap_1().flex_wrap().children(
+                                                READAHEAD_PRESETS.into_iter().map(|secs| {
+                                                    choice_chip(
+                                                        ElementId::Name(SharedString::from(
+                                                            format!("readahead-{secs}"),
+                                                        )),
+                                                        format!("{secs}s"),
+                                                        settings.readahead_secs == secs,
+                                                        palette,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            this.store
+                                                                .settings_mut()
+                                                                .readahead_secs = secs;
+                                                            this.store.settings_mut().cache_preset =
+                                                                CachePreset::Custom;
+                                                            this.apply_and_save_cache(cx);
+                                                        }),
+                                                    )
+                                                }),
+                                            ),
+                                        ))
+                                        .child(settings_row(
+                                            "Pause when buffer empties",
+                                            "Turn off for ultra-low-latency live streams.",
+                                            palette,
+                                            on_off_toggle(
+                                                "opt-cache-pause",
+                                                settings.cache_pause,
+                                                palette,
+                                                cx.listener(|this, _, _, cx| {
+                                                    let next = !this.store.settings().cache_pause;
+                                                    this.store.settings_mut().cache_pause = next;
+                                                    this.store.settings_mut().cache_preset =
+                                                        CachePreset::Custom;
+                                                    this.apply_and_save_cache(cx);
+                                                }),
+                                            ),
+                                        ))
+                                        .child(settings_row(
+                                            "Initial prebuffer before start",
+                                            "Wait for buffer fill before showing the first frame.",
+                                            palette,
+                                            on_off_toggle(
+                                                "opt-cache-init",
+                                                settings.cache_pause_initial,
+                                                palette,
+                                                cx.listener(|this, _, _, cx| {
+                                                    let next =
+                                                        !this.store.settings().cache_pause_initial;
+                                                    this.store.settings_mut().cache_pause_initial =
+                                                        next;
+                                                    this.store.settings_mut().cache_preset =
+                                                        CachePreset::Custom;
+                                                    this.apply_and_save_cache(cx);
+                                                }),
+                                            ),
+                                        ))
+                                        .child(settings_row(
+                                            "Resume wait after stall",
+                                            "Seconds of data buffered before resuming after underrun.",
+                                            palette,
+                                            h_flex().gap_1().children(
+                                                PAUSE_WAIT_PRESETS.into_iter().map(|secs| {
+                                                    choice_chip(
+                                                        ElementId::Name(SharedString::from(
+                                                            format!("pause-wait-{secs}"),
+                                                        )),
+                                                        format!("{secs}s"),
+                                                        (settings.cache_pause_wait_secs - secs)
+                                                            .abs()
+                                                            < 0.05,
+                                                        palette,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            this.store
+                                                                .settings_mut()
+                                                                .cache_pause_wait_secs = secs;
+                                                            this.store.settings_mut().cache_preset =
+                                                                CachePreset::Custom;
+                                                            this.apply_and_save_cache(cx);
+                                                        }),
+                                                    )
+                                                }),
+                                            ),
+                                        ))
+                                        .child(div().my_2().h(px(1.)).bg(palette.panel_border))
+                                        .child(settings_section_title("Connections", palette))
+                                        .child(settings_row(
+                                            "Network timeout",
+                                            "Abort unresponsive connections after this many seconds.",
+                                            palette,
+                                            h_flex().gap_1().children(
+                                                TIMEOUT_PRESETS.into_iter().map(|secs| {
+                                                    choice_chip(
+                                                        ElementId::Name(SharedString::from(
+                                                            format!("timeout-{secs}"),
+                                                        )),
+                                                        format!("{secs}s"),
+                                                        settings.network_timeout_secs == secs,
+                                                        palette,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            this.store
+                                                                .settings_mut()
+                                                                .network_timeout_secs = secs;
+                                                            this.store.settings_mut().cache_preset =
+                                                                CachePreset::Custom;
+                                                            this.apply_and_save_cache(cx);
+                                                        }),
+                                                    )
+                                                }),
+                                            ),
+                                        ))
+                                        .child(settings_row(
+                                            "Auto-reconnect dropped streams",
+                                            "Reconnect automatically on network drops or 5xx errors.",
+                                            palette,
+                                            on_off_toggle(
+                                                "opt-auto-reconnect",
+                                                settings.auto_reconnect,
+                                                palette,
+                                                cx.listener(|this, _, _, cx| {
+                                                    let next =
+                                                        !this.store.settings().auto_reconnect;
+                                                    this.store.settings_mut().auto_reconnect = next;
+                                                    this.apply_and_save_cache(cx);
+                                                }),
+                                            ),
+                                        ))
+                                        .child(settings_row(
+                                            "Max retry attempts",
+                                            "Automatic retries with backoff before showing an error.",
+                                            palette,
+                                            h_flex().gap_1().children(
+                                                RETRY_PRESETS.into_iter().map(|n| {
+                                                    choice_chip(
+                                                        ElementId::Name(SharedString::from(
+                                                            format!("retries-{n}"),
+                                                        )),
+                                                        n.to_string(),
+                                                        settings.max_stream_retries == n,
+                                                        palette,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            this.update_settings(
+                                                                |s| s.max_stream_retries = n,
+                                                                cx,
+                                                            );
+                                                        }),
+                                                    )
+                                                }),
+                                            ),
+                                        ))
+                                        .child(settings_row(
+                                            "Seek precision",
+                                            "Fast seeks to keyframes; Exact decodes to the exact frame.",
+                                            palette,
+                                            h_flex().gap_1().children(
+                                                [
+                                                    (SeekPrecision::Fast, "Fast"),
+                                                    (SeekPrecision::Balanced, "Balanced"),
+                                                    (SeekPrecision::Exact, "Exact"),
+                                                ]
+                                                .into_iter()
+                                                .map(|(mode, label)| {
+                                                    choice_chip(
+                                                        ElementId::Name(SharedString::from(
+                                                            format!("seek-prec-{label}"),
+                                                        )),
+                                                        label.to_string(),
+                                                        settings.seek_precision == mode,
+                                                        palette,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            this.store
+                                                                .settings_mut()
+                                                                .seek_precision = mode;
+                                                            this.apply_and_save_cache(cx);
+                                                        }),
+                                                    )
+                                                }),
+                                            ),
+                                        ))
                                         .child(
                                             v_flex()
-                                                .gap_1()
-                                                .child(section_label(
-                                                    "Custom HTTP User-Agent (applies on next stream)",
-                                                    palette,
-                                                ))
-                                                .child(Input::new(&self.user_agent_input)),
+                                                .pt_3()
+                                                .mt_1()
+                                                .gap_2p5()
+                                                .border_t_1()
+                                                .border_color(palette.panel_border)
+                                                .child(
+                                                    v_flex()
+                                                        .gap_1()
+                                                        .child(section_label(
+                                                            "Custom HTTP User-Agent (applies on next stream)",
+                                                            palette,
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .rounded(px(7.))
+                                                                .bg(palette.window_deep)
+                                                                .child(Input::new(
+                                                                    &self.user_agent_input,
+                                                                )),
+                                                        ),
+                                                )
+                                                .child(
+                                                    v_flex()
+                                                        .gap_1()
+                                                        .child(section_label(
+                                                            "Custom HTTP Referrer (applies on next stream)",
+                                                            palette,
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .rounded(px(7.))
+                                                                .bg(palette.window_deep)
+                                                                .child(Input::new(
+                                                                    &self.referrer_input,
+                                                                )),
+                                                        ),
+                                                ),
                                         )
                                         .child(
-                                            v_flex()
-                                                .gap_1()
-                                                .child(section_label(
-                                                    "Custom HTTP Referrer (applies on next stream)",
-                                                    palette,
-                                                ))
-                                                .child(Input::new(&self.referrer_input)),
+                                            h_flex().pt_2().justify_end().child(
+                                                Button::new("reset-cache-defaults")
+                                                    .small()
+                                                    .label("Reset cache defaults")
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.store
+                                                            .settings_mut()
+                                                            .reset_cache_defaults();
+                                                        this.user_agent_input.update(
+                                                            cx,
+                                                            |inp, cx| {
+                                                                inp.set_value("", window, cx);
+                                                            },
+                                                        );
+                                                        this.referrer_input.update(
+                                                            cx,
+                                                            |inp, cx| {
+                                                                inp.set_value("", window, cx);
+                                                            },
+                                                        );
+                                                        this.apply_and_save_cache(cx);
+                                                    })),
+                                            ),
                                         ),
                                 )
-                                .child(
-                                    h_flex().pt_2().justify_end().child(
-                                        Button::new("reset-cache-defaults")
-                                            .small()
-                                            .label("Reset cache defaults")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.store.settings_mut().reset_cache_defaults();
-                                                this.user_agent_input.update(cx, |inp, cx| {
-                                                    inp.set_value("", window, cx);
-                                                });
-                                                this.referrer_input.update(cx, |inp, cx| {
-                                                    inp.set_value("", window, cx);
-                                                });
-                                                this.apply_and_save_cache(cx);
-                                            })),
-                                    ),
-                                ),
-                        )
-                    })
-                    // Shortcuts & About tab
-                    .when(tab == SettingsTab::About, |el| {
-                        el.child(
-                            v_flex()
-                                .gap_4()
-                                .child(
+                            })
+                            // Dedicated searchable Keyboard Shortcuts page (Figma layout)
+                            .when(show_shortcuts, |el| {
+                                el.child(
                                     v_flex()
-                                        .gap_1p5()
-                                        .child(settings_section_title("Updates & about", palette))
+                                        .w_full()
+                                        .max_w(px(740.))
+                                        .gap_4()
+                                        .child(
+                                            div()
+                                                .rounded(px(7.))
+                                                .bg(palette.window_deep)
+                                                .border_1()
+                                                .border_color(palette.panel_border)
+                                                .child(Input::new(&self.shortcuts_search_input)),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .w_full()
+                                                .pb_2()
+                                                .border_b_1()
+                                                .border_color(palette.panel_border)
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.))
+                                                        .text_color(palette.tertiary_text)
+                                                        .child("Action"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.))
+                                                        .text_color(palette.tertiary_text)
+                                                        .child("Hotkey"),
+                                                ),
+                                        )
+                                        .child(shortcuts_list(palette, &self.shortcuts_query)),
+                                )
+                            })
+                            // Updates & About section
+                            .when(show_about, |el| {
+                                el.child(
+                                    v_flex()
+                                        .w_full()
+                                        .max_w(px(740.))
+                                        .gap_2()
+                                        .child(settings_section_title("Updates & About", palette))
                                         .child(settings_row(
                                             format!("v-player v{version}"),
                                             update_status,
                                             palette,
                                             Button::new("settings-check-update")
                                                 .small()
+                                                .primary()
                                                 .disabled(matches!(
                                                     self.update_state,
                                                     UpdateState::Checking
@@ -3837,33 +5059,43 @@ impl PlayerView {
                                             backend_label.to_string(),
                                             palette,
                                         ))
-                                        .child(info_row("Engine", api_label, palette)),
-                                )
-                                .child(
-                                    v_flex()
-                                        .gap_2()
-                                        .pt_3()
-                                        .border_t_1()
-                                        .border_color(palette.panel_border)
-                                        .child(settings_section_title(
-                                            "Keyboard shortcuts",
+                                        .child(info_row("Engine", api_label, palette))
+                                        .child(info_row(
+                                            "Accent color",
+                                            settings.accent_color,
                                             palette,
-                                        ))
-                                        .child(shortcuts_list(palette)),
-                                ),
-                        )
-                    }),
+                                        )),
+                                )
+                            })
+                            .when(
+                                searching
+                                    && !show_general
+                                    && !show_playback
+                                    && !show_subtitles
+                                    && !show_cache
+                                    && !show_about,
+                                |el| {
+                                    el.child(
+                                        div()
+                                            .py_8()
+                                            .text_size(px(13.))
+                                            .text_color(palette.secondary_text)
+                                            .child("No settings match your search."),
+                                    )
+                                },
+                            ),
+                    ),
             )
     }
 
     fn render_controls(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = PlayerPalette::default();
+        let palette = self.palette();
         let eased = if self.reduce_motion {
             self.controls_opacity
         } else {
             1.0 - (1.0 - self.controls_opacity).powi(3)
         };
-        let slide_offset = px(-((1.0 - eased) * 10.0));
+        let slide_offset = px(-((1.0 - eased) * 8.0));
 
         let ratio = if self.duration_secs > 0.0 {
             (self.position_secs / self.duration_secs).clamp(0.0, 1.0) as f32
@@ -3915,7 +5147,6 @@ impl PlayerView {
         };
 
         let is_expanded = self.seek_hovered || self.seek_dragging;
-        let track_height = if is_expanded { px(6.) } else { px(4.) };
         let play_icon = if self.paused || self.eof_reached {
             LucideIcon::Play
         } else {
@@ -3951,464 +5182,427 @@ impl PlayerView {
             |this: &mut Self, menu: ActiveMenu, cx: &mut Context<Self>| {
                 div()
                     .absolute()
-                    .bottom(px(46.))
+                    .bottom(px(48.))
                     .right_0()
                     .child(this.render_popover_menu(menu, cx))
             };
 
-        // Anchor controls and popovers together inside the centered capsule so
-        // popovers always open straight above their trigger even in 4K fullscreen.
-        div()
+        // Figma-style slim docked bottom control bar with anchored popovers.
+        h_flex()
+            .id("controls-capsule")
             .w_full()
-            .flex()
-            .justify_center()
-            .px_6()
-            .pb_5()
+            .h(px(54.))
+            .px_4()
+            .gap_3()
             .mb(slide_offset)
             .opacity(eased)
+            .items_center()
+            .bg(palette.panel.opacity(0.95))
+            .border_t_1()
+            .border_color(palette.panel_border)
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            // Left transport cluster
             .child(
-                v_flex()
-                    .id("controls-capsule")
-                    .w_full()
-                    .max_w(px(920.))
-                    .px_4()
-                    .py_2p5()
-                    .gap_2()
-                    .rounded(px(14.))
-                    .bg(palette.panel.opacity(0.92))
-                    .border_1()
-                    .border_color(palette.panel_border)
-                    .occlude()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    // Seek bar row
+                h_flex()
+                    .items_center()
+                    .gap_1()
+                    .flex_shrink_0()
+                    .child(self.icon_button(
+                        "skip-back-btn",
+                        LucideIcon::SkipBack,
+                        "Back 10s (Shift+←)",
+                        false,
+                        |this, _, cx| {
+                            this.seek_by(-10.0, cx);
+                        },
+                        cx,
+                    ))
                     .child(
-                        h_flex()
-                            .w_full()
+                        div()
+                            .id("play-pause-btn")
+                            .w(px(42.))
+                            .h(px(30.))
+                            .flex()
                             .items_center()
-                            .gap_3()
+                            .justify_center()
+                            .rounded(px(7.))
+                            .cursor_pointer()
+                            .bg(palette.accent)
+                            .hover(|s| s.bg(palette.accent_dim))
+                            .active(|s| s.opacity(0.85))
+                            .tooltip(|window, cx| {
+                                Tooltip::new("Play / Pause (Space)").build(window, cx)
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_pause(true, cx);
+                            }))
                             .child(
-                                div()
-                                    .w(px(48.))
-                                    .text_size(px(12.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(palette.text)
-                                    .child(format_time(self.position_secs)),
-                            )
-                            .child(
-                                div()
-                                    .id("seek-bar")
-                                    .flex_1()
-                                    .h(px(22.))
-                                    .relative()
-                                    .flex()
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                                        this.seek_hovered = *hovered;
-                                        if !*hovered && !this.seek_dragging {
-                                            this.seek_hover_ratio = None;
-                                        }
-                                        cx.notify();
-                                    }))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                                            this.seek_dragging = true;
-                                            this.last_pointer_move = Instant::now();
-                                            this.seek_from_x(ev.position.x, true, cx);
-                                        }),
-                                    )
-                                    .on_mouse_move(cx.listener(
-                                        |this, ev: &MouseMoveEvent, _, cx| {
-                                            this.last_pointer_move = Instant::now();
-                                            let commit = this.seek_dragging;
-                                            this.seek_from_x(ev.position.x, commit, cx);
-                                            if !commit {
-                                                cx.notify();
-                                            }
-                                        },
-                                    ))
-                                    .on_mouse_up(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.seek_dragging = false;
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child(
-                                        canvas(
-                                            move |bounds, _, _| {
-                                                bounds_cell.set(bounds);
-                                            },
-                                            |_, _, _, _| {},
-                                        )
-                                        .absolute()
-                                        .size_full(),
-                                    )
-                                    .when_some(hover_preview, |el, (r, label)| {
-                                        el.child(
-                                            div()
-                                                .absolute()
-                                                .bottom(px(24.))
-                                                .left(relative((r - 0.04).clamp(0.0, 0.9)))
-                                                .px_2()
-                                                .py_0p5()
-                                                .rounded(px(4.))
-                                                .bg(palette.video_surround.opacity(0.92))
-                                                .border_1()
-                                                .border_color(palette.panel_border)
-                                                .text_size(px(11.))
-                                                .text_color(palette.text)
-                                                .child(label),
-                                        )
-                                    })
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .h(track_height)
-                                            .rounded_full()
-                                            .bg(palette.track)
-                                            .relative()
-                                            .when(buffered_ratio > ratio + 0.002, |el| {
-                                                el.child(
-                                                    div()
-                                                        .absolute()
-                                                        .left_0()
-                                                        .top_0()
-                                                        .h_full()
-                                                        .w(relative(buffered_ratio))
-                                                        .rounded_full()
-                                                        .bg(palette.downloaded.opacity(0.65)),
-                                                )
-                                            })
-                                            .when_some(loop_a_ratio, |el, a| {
-                                                let end = loop_b_ratio.unwrap_or(a);
-                                                let seg_w = (end - a).max(0.006);
-                                                el.child(
-                                                    div()
-                                                        .absolute()
-                                                        .left(relative(a))
-                                                        .top(px(-2.))
-                                                        .h(px(8.))
-                                                        .w(relative(seg_w))
-                                                        .rounded_full()
-                                                        .bg(palette.warning.opacity(0.75)),
-                                                )
-                                            })
-                                            .child(
-                                                div()
-                                                    .h_full()
-                                                    .w(relative(ratio))
-                                                    .rounded_full()
-                                                    .bg(palette.played),
-                                            )
-                                            .when(is_expanded, |el| {
-                                                el.child(
-                                                    div()
-                                                        .absolute()
-                                                        .top(px(-4.))
-                                                        .left(relative((ratio - 0.008).max(0.0)))
-                                                        .size(px(14.))
-                                                        .rounded_full()
-                                                        .bg(palette.played),
-                                                )
-                                            }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .w(px(48.))
-                                    .text_size(px(12.))
-                                    .text_color(palette.secondary_text)
-                                    .flex()
-                                    .justify_end()
-                                    .child(format_time(self.duration_secs)),
+                                Icon::new(play_icon)
+                                    .size(px(16.))
+                                    .text_color(palette.accent_fg),
                             ),
                     )
-                    // Transport row
+                    .child(self.icon_button(
+                        "skip-forward-btn",
+                        LucideIcon::SkipForward,
+                        "Forward 10s (Shift+→)",
+                        false,
+                        |this, _, cx| {
+                            this.seek_by(10.0, cx);
+                        },
+                        cx,
+                    )),
+            )
+            // Current time
+            .child(
+                div()
+                    .w(px(48.))
+                    .flex_shrink_0()
+                    .text_size(px(12.))
+                    .text_color(palette.body_text)
+                    .flex()
+                    .justify_end()
+                    .child(format_time(self.position_secs)),
+            )
+            // Center: Figma-style rounded seek bar well with blue buffer & vertical pill thumb
+            .child(
+                div()
+                    .id("seek-bar")
+                    .flex_1()
+                    .min_w(px(80.))
+                    .h(px(26.))
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        this.seek_hovered = *hovered;
+                        if !*hovered && !this.seek_dragging {
+                            this.seek_hover_ratio = None;
+                        }
+                        cx.notify();
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                            this.seek_dragging = true;
+                            this.last_pointer_move = Instant::now();
+                            this.seek_from_x(ev.position.x, true, cx);
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                        this.last_pointer_move = Instant::now();
+                        let commit = this.seek_dragging;
+                        this.seek_from_x(ev.position.x, commit, cx);
+                        if !commit {
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.seek_dragging = false;
+                            cx.notify();
+                        }),
+                    )
                     .child(
-                        h_flex()
+                        canvas(
+                            move |bounds, _, _| {
+                                bounds_cell.set(bounds);
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .size_full(),
+                    )
+                    .when_some(hover_preview, |el, (r, label)| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .bottom(px(30.))
+                                .left(relative((r - 0.04).clamp(0.0, 0.9)))
+                                .px_2()
+                                .py_0p5()
+                                .rounded(px(5.))
+                                .bg(palette.popover)
+                                .border_1()
+                                .border_color(palette.border_bright)
+                                .text_size(px(11.))
+                                .text_color(palette.text)
+                                .child(label),
+                        )
+                    })
+                    .child(
+                        div()
                             .w_full()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(
-                                        div()
-                                            .id("play-pause-btn")
-                                            .size(px(38.))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .rounded_full()
-                                            .cursor_pointer()
-                                            .bg(palette.played)
-                                            .hover(|s| s.opacity(0.9))
-                                            .active(|s| s.opacity(0.75))
-                                            .tooltip(|window, cx| {
-                                                Tooltip::new("Play / Pause (Space)")
-                                                    .build(window, cx)
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.toggle_pause(true, cx);
-                                            }))
-                                            .child(
-                                                Icon::new(play_icon)
-                                                    .size(px(17.))
-                                                    .text_color(palette.play_button_fg),
-                                            ),
-                                    )
-                                    .child(self.icon_button(
-                                        "skip-back-btn",
-                                        LucideIcon::SkipBack,
-                                        "Back 10s (Shift+←)",
-                                        false,
-                                        |this, _, cx| {
-                                            this.seek_by(-10.0, cx);
-                                        },
-                                        cx,
-                                    ))
-                                    .child(self.icon_button(
-                                        "skip-forward-btn",
-                                        LucideIcon::SkipForward,
-                                        "Forward 10s (Shift+→)",
-                                        false,
-                                        |this, _, cx| {
-                                            this.seek_by(10.0, cx);
-                                        },
-                                        cx,
-                                    ))
-                                    .child(
-                                        div().w(px(1.)).h(px(18.)).mx_1().bg(palette.panel_border),
-                                    )
-                                    .child(self.icon_button(
-                                        "mute-btn",
-                                        vol_icon,
-                                        "Mute / Unmute (M)",
-                                        self.muted,
-                                        |this, _, cx| {
-                                            let next = !this.muted;
-                                            this.muted = next;
-                                            if let Some(player) = &this.player {
-                                                let _ = player.set_muted(next);
-                                            }
-                                            this.store.settings_mut().muted = next;
-                                            let _ = this.store.save();
-                                            cx.notify();
-                                        },
-                                        cx,
-                                    ))
-                                    .child(
-                                        div().w(px(88.)).child(Slider::new(&self.volume_slider)),
-                                    ),
-                            )
-                            // Center: live buffering / loading / seeking / retry pill
-                            .when_some(status_text, |row, text| {
-                                let is_retry = self.retry_at.is_some();
-                                let icon = if is_retry {
-                                    LucideIcon::CircleAlert
-                                } else {
-                                    LucideIcon::LoaderCircle
-                                };
-                                let color = if is_retry {
-                                    palette.warning
-                                } else {
-                                    palette.downloaded
-                                };
-                                row.child(
-                                    h_flex()
-                                        .min_w_0()
-                                        .gap_1p5()
-                                        .items_center()
-                                        .px_2p5()
-                                        .py_1()
-                                        .rounded(px(6.))
-                                        .bg(palette.window_bg.opacity(0.85))
-                                        .border_1()
-                                        .border_color(color.opacity(0.45))
-                                        .child(Icon::new(icon).size(px(12.)).text_color(color))
-                                        .child(
-                                            div()
-                                                .text_size(px(11.))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .truncate()
-                                                .text_color(if is_retry {
-                                                    palette.warning
-                                                } else {
-                                                    palette.text
-                                                })
-                                                .child(text),
-                                        ),
+                            .h(if is_expanded { px(16.) } else { px(14.) })
+                            .rounded(px(4.))
+                            .bg(palette.window_deep)
+                            .relative()
+                            .overflow_hidden()
+                            .when(buffered_ratio > ratio + 0.002, |el| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .left_0()
+                                        .top_0()
+                                        .h_full()
+                                        .w(relative(buffered_ratio))
+                                        .bg(palette.downloaded.opacity(0.35)),
                                 )
                             })
-                            // Right: each button anchors its own popover directly above it
+                            .when_some(loop_a_ratio, |el, a| {
+                                let end = loop_b_ratio.unwrap_or(a);
+                                let seg_w = (end - a).max(0.006);
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .left(relative(a))
+                                        .top_0()
+                                        .h_full()
+                                        .w(relative(seg_w))
+                                        .bg(palette.warning.opacity(0.35)),
+                                )
+                            })
                             .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .relative()
-                                            .when(active_menu == Some(ActiveMenu::Speed), |el| {
-                                                el.child(render_anchored_popover(
-                                                    self,
-                                                    ActiveMenu::Speed,
-                                                    cx,
-                                                ))
-                                            })
-                                            .child(
-                                                div()
-                                                    .id("speed-menu-btn")
-                                                    .h(px(30.))
-                                                    .px_2()
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .rounded(px(7.))
-                                                    .cursor_pointer()
-                                                    .text_size(px(12.))
-                                                    .font_weight(if speed_modified {
-                                                        FontWeight::SEMIBOLD
-                                                    } else {
-                                                        FontWeight::NORMAL
-                                                    })
-                                                    .when(
-                                                        active_menu == Some(ActiveMenu::Speed)
-                                                            || speed_modified,
-                                                        |s| s.bg(palette.downloaded.opacity(0.22)),
-                                                    )
-                                                    .text_color(if speed_modified {
-                                                        palette.downloaded
-                                                    } else {
-                                                        palette.text.opacity(0.92)
-                                                    })
-                                                    .hover(|s| s.bg(palette.raised))
-                                                    .tooltip(|window, cx| {
-                                                        Tooltip::new(
-                                                            "Playback speed (1 resets to 1×)",
-                                                        )
-                                                        .build(window, cx)
-                                                    })
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        this.toggle_menu(ActiveMenu::Speed, cx);
-                                                    }))
-                                                    .child(format_speed(self.speed)),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .relative()
-                                            .when(
-                                                active_menu == Some(ActiveMenu::Subtitles),
-                                                |el| {
-                                                    el.child(render_anchored_popover(
-                                                        self,
-                                                        ActiveMenu::Subtitles,
-                                                        cx,
-                                                    ))
-                                                },
-                                            )
-                                            .child(self.icon_button(
-                                                "subtitles-menu-btn",
-                                                LucideIcon::Captions,
-                                                "Subtitles (S / C)",
-                                                active_menu == Some(ActiveMenu::Subtitles),
-                                                |this, _, cx| {
-                                                    this.toggle_menu(ActiveMenu::Subtitles, cx);
-                                                },
-                                                cx,
-                                            ))
-                                            .when(sub_active, |el| {
-                                                el.child(
-                                                    div()
-                                                        .absolute()
-                                                        .bottom(px(4.))
-                                                        .left(px(15.))
-                                                        .size(px(4.))
-                                                        .rounded_full()
-                                                        .bg(palette.downloaded),
-                                                )
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .relative()
-                                            .when(active_menu == Some(ActiveMenu::Audio), |el| {
-                                                el.child(render_anchored_popover(
-                                                    self,
-                                                    ActiveMenu::Audio,
-                                                    cx,
-                                                ))
-                                            })
-                                            .child(self.icon_button(
-                                                "audio-menu-btn",
-                                                LucideIcon::Languages,
-                                                "Audio tracks (A)",
-                                                active_menu == Some(ActiveMenu::Audio),
-                                                |this, _, cx| {
-                                                    this.toggle_menu(ActiveMenu::Audio, cx);
-                                                },
-                                                cx,
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .relative()
-                                            .when_some(
-                                                active_menu.filter(|m| {
-                                                    matches!(
-                                                        m,
-                                                        ActiveMenu::More
-                                                            | ActiveMenu::Video
-                                                            | ActiveMenu::Info
-                                                            | ActiveMenu::Shortcuts
-                                                    )
-                                                }),
-                                                |el, menu| {
-                                                    el.child(render_anchored_popover(
-                                                        self, menu, cx,
-                                                    ))
-                                                },
-                                            )
-                                            .child(self.icon_button(
-                                                "more-menu-btn",
-                                                LucideIcon::Ellipsis,
-                                                "More options",
-                                                matches!(
-                                                    active_menu,
-                                                    Some(
-                                                        ActiveMenu::More
-                                                            | ActiveMenu::Video
-                                                            | ActiveMenu::Info
-                                                            | ActiveMenu::Shortcuts
-                                                    )
-                                                ),
-                                                |this, _, cx| {
-                                                    this.toggle_menu(ActiveMenu::More, cx);
-                                                },
-                                                cx,
-                                            )),
-                                    )
-                                    .child(self.icon_button(
-                                        "fullscreen-btn",
-                                        fs_icon,
-                                        "Fullscreen (F)",
-                                        window.is_fullscreen(),
-                                        |_, window, cx| {
-                                            window.toggle_fullscreen();
-                                            cx.notify();
-                                        },
-                                        cx,
-                                    )),
-                            ),
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .top_0()
+                                    .h_full()
+                                    .w(relative(ratio))
+                                    .bg(palette.accent_bg)
+                                    .border_r_2()
+                                    .border_color(palette.accent),
+                            )
+                            .when(is_expanded, |el| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .top(px(-1.))
+                                        .left(relative((ratio - 0.003).max(0.0)))
+                                        .w(px(5.))
+                                        .h(px(18.))
+                                        .rounded(px(2.))
+                                        .bg(palette.accent),
+                                )
+                            }),
                     ),
+            )
+            // Duration
+            .child(
+                div()
+                    .w(px(48.))
+                    .flex_shrink_0()
+                    .text_size(px(12.))
+                    .text_color(palette.secondary_text)
+                    .child(format_time(self.duration_secs)),
+            )
+            // Optional live buffering / retry pill
+            .when_some(status_text, |row, text| {
+                let is_retry = self.retry_at.is_some();
+                let icon = if is_retry {
+                    LucideIcon::CircleAlert
+                } else {
+                    LucideIcon::LoaderCircle
+                };
+                let color = if is_retry {
+                    palette.warning
+                } else {
+                    palette.downloaded
+                };
+                row.child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .gap_1p5()
+                        .items_center()
+                        .px_2p5()
+                        .py_1()
+                        .rounded(px(6.))
+                        .bg(palette.window_deep)
+                        .border_1()
+                        .border_color(color.opacity(0.5))
+                        .child(Icon::new(icon).size(px(12.)).text_color(color))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if is_retry {
+                                    palette.warning
+                                } else {
+                                    palette.text
+                                })
+                                .child(text),
+                        ),
+                )
+            })
+            // Right cluster: Volume + anchored popovers + Fullscreen
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_1()
+                    .flex_shrink_0()
+                    .child(self.icon_button(
+                        "mute-btn",
+                        vol_icon,
+                        "Mute / Unmute (M)",
+                        self.muted,
+                        |this, _, cx| {
+                            let next = !this.muted;
+                            this.muted = next;
+                            if let Some(player) = &this.player {
+                                let _ = player.set_muted(next);
+                            }
+                            this.store.settings_mut().muted = next;
+                            let _ = this.store.save();
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .w(px(82.))
+                            .pr_1()
+                            .child(Slider::new(&self.volume_slider)),
+                    )
+                    .child(div().w(px(1.)).h(px(18.)).mx_0p5().bg(palette.panel_border))
+                    .child(
+                        div()
+                            .relative()
+                            .when(active_menu == Some(ActiveMenu::Speed), |el| {
+                                el.child(render_anchored_popover(self, ActiveMenu::Speed, cx))
+                            })
+                            .child(
+                                div()
+                                    .id("speed-menu-btn")
+                                    .h(px(30.))
+                                    .px_2()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(7.))
+                                    .cursor_pointer()
+                                    .text_size(px(12.))
+                                    .font_weight(if speed_modified {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .when(
+                                        active_menu == Some(ActiveMenu::Speed) || speed_modified,
+                                        |s| s.bg(palette.accent_bg),
+                                    )
+                                    .text_color(if speed_modified {
+                                        palette.accent
+                                    } else {
+                                        palette.body_text
+                                    })
+                                    .hover(|s| s.bg(palette.raised))
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("Playback speed (1 resets to 1×)")
+                                            .build(window, cx)
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_menu(ActiveMenu::Speed, cx);
+                                    }))
+                                    .child(format_speed(self.speed)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .when(active_menu == Some(ActiveMenu::Subtitles), |el| {
+                                el.child(render_anchored_popover(self, ActiveMenu::Subtitles, cx))
+                            })
+                            .child(self.icon_button(
+                                "subtitles-menu-btn",
+                                LucideIcon::Captions,
+                                "Subtitles (S / C)",
+                                active_menu == Some(ActiveMenu::Subtitles),
+                                |this, _, cx| {
+                                    this.toggle_menu(ActiveMenu::Subtitles, cx);
+                                },
+                                cx,
+                            ))
+                            .when(sub_active, |el| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .bottom(px(4.))
+                                        .left(px(15.))
+                                        .size(px(4.))
+                                        .rounded_full()
+                                        .bg(palette.accent),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .when(active_menu == Some(ActiveMenu::Audio), |el| {
+                                el.child(render_anchored_popover(self, ActiveMenu::Audio, cx))
+                            })
+                            .child(self.icon_button(
+                                "audio-menu-btn",
+                                LucideIcon::Languages,
+                                "Audio tracks (A)",
+                                active_menu == Some(ActiveMenu::Audio),
+                                |this, _, cx| {
+                                    this.toggle_menu(ActiveMenu::Audio, cx);
+                                },
+                                cx,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .when_some(
+                                active_menu.filter(|m| {
+                                    matches!(
+                                        m,
+                                        ActiveMenu::More
+                                            | ActiveMenu::Video
+                                            | ActiveMenu::Info
+                                            | ActiveMenu::Shortcuts
+                                    )
+                                }),
+                                |el, menu| el.child(render_anchored_popover(self, menu, cx)),
+                            )
+                            .child(self.icon_button(
+                                "more-menu-btn",
+                                LucideIcon::Ellipsis,
+                                "More options",
+                                matches!(
+                                    active_menu,
+                                    Some(
+                                        ActiveMenu::More
+                                            | ActiveMenu::Video
+                                            | ActiveMenu::Info
+                                            | ActiveMenu::Shortcuts
+                                    )
+                                ),
+                                |this, _, cx| {
+                                    this.toggle_menu(ActiveMenu::More, cx);
+                                },
+                                cx,
+                            )),
+                    )
+                    .child(self.icon_button(
+                        "fullscreen-btn",
+                        fs_icon,
+                        "Fullscreen (F)",
+                        window.is_fullscreen(),
+                        |_, window, cx| {
+                            window.toggle_fullscreen();
+                            cx.notify();
+                        },
+                        cx,
+                    )),
             )
     }
 }
@@ -4433,7 +5627,7 @@ impl Render for PlayerView {
             cx.drop_image(old, Some(window));
         }
         self.sync_surface_size(window.bounds());
-        let palette = PlayerPalette::default();
+        let palette = self.palette();
         let screen = self.screen;
         let is_fs = window.is_fullscreen();
         let title = match screen {
@@ -4866,6 +6060,9 @@ impl Render for PlayerView {
                                     .child(self.render_controls(window, cx)),
                             )
                         })
+                    })
+                    .when(self.stream_modal_open, |el| {
+                        el.child(self.render_stream_modal(cx))
                     }),
             )
     }
@@ -4935,6 +6132,126 @@ fn titlebar_icon_button(
         .child(Icon::new(icon).size(px(14.)).text_color(palette.text))
 }
 
+fn sidebar_nav_item(
+    id: &'static str,
+    icon: LucideIcon,
+    label: &'static str,
+    active: bool,
+    palette: PlayerPalette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    h_flex()
+        .id(id)
+        .w_full()
+        .h(px(34.))
+        .px_2p5()
+        .gap_2p5()
+        .rounded(px(7.))
+        .cursor_pointer()
+        .items_center()
+        .bg(if active {
+            palette.raised
+        } else {
+            gpui_kit::transparent_black()
+        })
+        .hover(|s| {
+            s.bg(if active {
+                palette.raised
+            } else {
+                palette.raised.opacity(0.6)
+            })
+        })
+        .on_click(on_click)
+        .child(Icon::new(icon).size(px(15.)).text_color(if active {
+            palette.accent
+        } else {
+            palette.secondary_text
+        }))
+        .child(
+            div()
+                .text_size(px(13.))
+                .font_weight(if active {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if active {
+                    palette.text
+                } else {
+                    palette.body_text
+                })
+                .child(label),
+        )
+}
+
+fn settings_group_label(text: &'static str, palette: PlayerPalette) -> impl IntoElement {
+    div()
+        .px_2p5()
+        .pt_1()
+        .pb_1()
+        .text_size(px(11.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(palette.tertiary_text)
+        .child(text)
+}
+
+/// Figma-inspired ON/OFF pill toggle using the customizable accent color.
+fn on_off_toggle(
+    id: &'static str,
+    checked: bool,
+    palette: PlayerPalette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    h_flex()
+        .id(id)
+        .w(px(54.))
+        .h(px(24.))
+        .p_0p5()
+        .rounded(px(5.))
+        .cursor_pointer()
+        .items_center()
+        .justify_between()
+        .bg(if checked {
+            palette.accent_bg
+        } else {
+            palette.raised
+        })
+        .border_1()
+        .border_color(if checked {
+            palette.accent.opacity(0.55)
+        } else {
+            palette.border_bright
+        })
+        .on_click(on_click)
+        .when(checked, |row| {
+            row.child(
+                div()
+                    .pl_1()
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette.accent)
+                    .child("ON"),
+            )
+            .child(div().size(px(18.)).rounded(px(3.)).bg(palette.accent))
+        })
+        .when(!checked, |row| {
+            row.child(
+                div()
+                    .size(px(18.))
+                    .rounded(px(3.))
+                    .bg(palette.tertiary_text),
+            )
+            .child(
+                div()
+                    .pr_1()
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette.secondary_text)
+                    .child("OFF"),
+            )
+        })
+}
+
 fn choice_chip(
     id: ElementId,
     label: String,
@@ -4950,41 +6267,28 @@ fn choice_chip(
         .cursor_pointer()
         .text_size(px(12.))
         .bg(if active {
-            palette.downloaded.opacity(0.28)
+            palette.accent_bg
         } else {
             palette.raised
         })
-        .text_color(if active { palette.played } else { palette.text })
-        .hover(|s| s.bg(palette.track))
-        .on_click(on_click)
-        .child(label)
-}
-
-fn filter_chip(
-    id: &'static str,
-    label: &'static str,
-    active: bool,
-    palette: PlayerPalette,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .px_2()
-        .py_0p5()
-        .rounded(px(5.))
-        .cursor_pointer()
-        .text_size(px(11.))
-        .bg(if active {
-            palette.raised
+        .border_1()
+        .border_color(if active {
+            palette.accent.opacity(0.55)
         } else {
             gpui_kit::transparent_black()
         })
         .text_color(if active {
-            palette.played
+            palette.accent
         } else {
-            palette.secondary_text
+            palette.body_text
         })
-        .hover(|s| s.text_color(palette.text))
+        .hover(|s| {
+            if active {
+                s
+            } else {
+                s.bg(palette.track).text_color(palette.text)
+            }
+        })
         .on_click(on_click)
         .child(label)
 }
@@ -5030,7 +6334,8 @@ fn menu_row(
         })
 }
 
-fn shortcuts_list(palette: PlayerPalette) -> impl IntoElement {
+fn shortcuts_list(palette: PlayerPalette, query: &str) -> impl IntoElement {
+    let q = query.trim().to_ascii_lowercase();
     let items: [(&str, &str); 15] = [
         ("Space", "Play / Pause"),
         ("← / →", "Seek by step"),
@@ -5046,33 +6351,57 @@ fn shortcuts_list(palette: PlayerPalette) -> impl IntoElement {
         ("I", "Media & cache info"),
         ("Ctrl+Shift+S", "Save screenshot"),
         ("F / Double-click", "Fullscreen"),
-        ("Ctrl+O / Ctrl+,", "Open file / Settings"),
+        (
+            "Ctrl+O / Ctrl+L / Ctrl+,",
+            "Open file / Open stream / Settings",
+        ),
     ];
-    v_flex().gap_1().children(items.into_iter().map(|(k, v)| {
-        h_flex()
-            .w_full()
-            .py_0p5()
-            .items_center()
-            .justify_between()
-            .child(
+    let filtered: Vec<(&str, &str)> = items
+        .into_iter()
+        .filter(|(k, v)| {
+            q.is_empty()
+                || k.to_ascii_lowercase().contains(&q)
+                || v.to_ascii_lowercase().contains(&q)
+        })
+        .collect();
+    v_flex()
+        .gap_1()
+        .when(filtered.is_empty(), |col| {
+            col.child(
                 div()
+                    .py_4()
                     .text_size(px(12.))
                     .text_color(palette.secondary_text)
-                    .child(v),
+                    .child("No shortcuts match your search."),
             )
-            .child(
-                div()
-                    .px_1p5()
-                    .py_0p5()
-                    .rounded(px(4.))
-                    .bg(palette.window_bg)
-                    .border_1()
-                    .border_color(palette.panel_border)
-                    .text_size(px(11.))
-                    .text_color(palette.text)
-                    .child(k),
-            )
-    }))
+        })
+        .children(filtered.into_iter().map(|(k, v)| {
+            h_flex()
+                .w_full()
+                .py_1p5()
+                .border_b_1()
+                .border_color(palette.panel_border.opacity(0.45))
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(palette.body_text)
+                        .child(v),
+                )
+                .child(
+                    div()
+                        .px_2()
+                        .py_0p5()
+                        .rounded(px(5.))
+                        .bg(palette.window_deep)
+                        .border_1()
+                        .border_color(palette.panel_border)
+                        .text_size(px(11.))
+                        .text_color(palette.text)
+                        .child(k),
+                )
+        }))
 }
 
 fn settings_section_title(text: &'static str, palette: PlayerPalette) -> impl IntoElement {
@@ -5165,7 +6494,7 @@ fn track_row(
         .items_center()
         .justify_between()
         .bg(if selected {
-            palette.downloaded.opacity(0.2)
+            palette.accent_bg
         } else {
             gpui_kit::transparent_black()
         })
@@ -5180,9 +6509,9 @@ fn track_row(
                     div()
                         .text_size(px(13.))
                         .text_color(if selected {
-                            palette.played
-                        } else {
                             palette.text
+                        } else {
+                            palette.body_text
                         })
                         .truncate()
                         .child(label),
@@ -5201,7 +6530,7 @@ fn track_row(
             row.child(
                 Icon::new(LucideIcon::Check)
                     .size(px(14.))
-                    .text_color(palette.downloaded),
+                    .text_color(palette.accent),
             )
         })
 }

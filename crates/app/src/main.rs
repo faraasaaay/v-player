@@ -31,7 +31,11 @@ fn main() {
     // Embed the complete Lucide SVG catalog (`AllAssets`) so all media icons render.
     application().with_assets(assets::AllAssets).run(move |cx| {
         init(cx);
-        apply_player_theme(cx);
+        let initial_accent = v_player_store::Store::load()
+            .settings()
+            .accent_color
+            .clone();
+        apply_player_theme(&initial_accent, cx);
         bind_shortcuts(cx);
 
         let bounds = Bounds::centered(None, size(px(1280.), px(760.)), cx);
